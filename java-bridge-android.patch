@@ -1,0 +1,2108 @@
+diff --git a/.github/workflows/android-source.yml b/.github/workflows/android-source.yml
+index fb822a6..5112525 100644
+--- a/.github/workflows/android-source.yml
++++ b/.github/workflows/android-source.yml
+@@ -15,6 +15,10 @@ on:
+         description: Build a public APK for one ABI and upload it as an artifact
+         type: boolean
+         default: false
++      java_mods:
++        description: Build the optional Java bridge into the APK (feature java-mods)
++        type: boolean
++        default: false
+       abi:
+         description: ABI built when build_apk is enabled
+         type: choice
+@@ -134,8 +138,11 @@ jobs:
+       - name: Build the debug APK with Gradle
+         env:
+           ABI: ${{ inputs.abi }}
++          JAVA_MODS: ${{ inputs.java_mods }}
+         run: |
+-          python3 tools/android_build.py --abi "$ABI" --public --profile fast \
++          extra=()
++          if [[ "$JAVA_MODS" == "true" ]]; then extra+=(--java-mods); fi
++          python3 tools/android_build.py --abi "$ABI" --public --profile fast "${extra[@]}" \
+             --sdk "$ANDROID_HOME" --java-home "${JAVA_HOME_17_X64:-$JAVA_HOME}" --gradle "$(command -v gradle)" \
+             --ndk-version 28.2.13676358 --build-tools-version 35.0.0 \
+             --dev-build "${GITHUB_RUN_NUMBER}.${GITHUB_SHA:0:12}" \
+diff --git a/Cargo.toml b/Cargo.toml
+index 88e780b..47e0533 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -2,6 +2,7 @@
+ exclude = ["launcher", "crates/horizon-telemetry-server", "crates/horizon-mod-registry", "third_party/wgpu-hal", "third_party/winit", "third_party/naga"]
+ members = [
+     "crates/horizon-android",
++    "crates/horizon-jvm-host",
+     "crates/horizon-core",
+     "crates/horizon-dualsense",
+     "crates/horizon-narrator",
+diff --git a/crates/horizon-android/Cargo.toml b/crates/horizon-android/Cargo.toml
+index e6b738c..ff679ce 100644
+--- a/crates/horizon-android/Cargo.toml
++++ b/crates/horizon-android/Cargo.toml
+@@ -37,7 +37,9 @@ horizon-protocol = { path = "../horizon-protocol" }
+ horizon-server-files = { path = "../horizon-server-files" }
+ horizon-shaders = { path = "../horizon-shaders" }
+ horizon-friends = { path = "../horizon-friends" }
+-# Native mod discovery shares the upstream index. Java mods are not supported.
++# Optional Java bridge (feature `java-mods`): one in-process OpenJDK 25 VM, loaded at run time.
++horizon-jvm-host = { path = "../horizon-jvm-host", optional = true, features = ["installer"] }
++# Native mod discovery shares the upstream index.
+ horizon-mods = { path = "../horizon-mods", default-features = false, features = ["index"] }
+ wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "vulkan", "metal", "wgsl", "naga-ir"] }
+ winit = { version = "0.30.13", features = ["android-native-activity"] }
+@@ -76,6 +78,8 @@ rustix = { version = "1", default-features = false, features = ["std", "time", "
+ default = ["mods", "audio"]
+ audio = ["horizon-client/audio"]
+ controllers = []
++# Java mods: starts the bridge's Java VM when a runtime is installed (docs/java-bridge-android.md).
++java-mods = ["dep:horizon-jvm-host"]
+ mods = ["horizon-client/mods", "horizon-mods/runtime"]
+ 
+ [lints]
+diff --git a/crates/horizon-client/src/android_main.rs b/crates/horizon-client/src/android_main.rs
+index 0aacf3f..330bca0 100644
+--- a/crates/horizon-client/src/android_main.rs
++++ b/crates/horizon-client/src/android_main.rs
+@@ -219,6 +219,24 @@ fn android_main(app: AndroidApp) {
+     if let Err(error) = diagnostics::initialize(&home, serde_json::json!({})) {
+         log::error!("Cannot initialize local diagnostics: {error}");
+     }
++    // After diagnostics start, so the bridge's own log lines reach the diagnostic log too.
++    #[cfg(feature = "java-mods")]
++    {
++        // The bridge's own Java (built into the APK): small, read here where the asset manager is.
++        let asset = |name: &str| -> Vec<u8> {
++            let mut bytes = Vec::new();
++            if let Ok(path) = std::ffi::CString::new(format!("java/{name}")) {
++                if let Some(mut file) = app.asset_manager().open(&path) {
++                    let _ = std::io::Read::read_to_end(&mut file, &mut bytes);
++                }
++            }
++            bytes
++        };
++        java_bridge::start(
++            &home,
++            java_bridge::Assets { bridge_jar: asset("horizon-bridge.jar"), hello_jar: asset("horizon-hello.jar") },
++        );
++    }
+     if let Ok(vm) = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) } {
+         secure_store::initialize(vm);
+     }
+@@ -289,3 +307,213 @@ fn android_main(app: AndroidApp) {
+     drop(launcher);
+     drop(_exit_guard);
+ }
++
++/// The optional Java bridge (feature `java-mods`): runs Fabric mods from `<files>/horizon-mods`, the
++/// folder Horizon's own mod import fills (and the Files app shows as "Mods"). It stays completely off
++/// (no VM, no memory) while that folder holds no `.jar`. With jars it downloads a pinned OpenJDK 25
++/// runtime and Fabric Loader once (SHA-256 checked), starts one in-process Java VM on its own thread
++/// and runs the mods' `main` entrypoints. Any failure only logs: the game starts as usual.
++/// See docs/java-bridge-android.md.
++#[cfg(feature = "java-mods")]
++mod java_bridge {
++    use horizon_jvm_host::{JvmConfig, JvmHost, fabric, find_runtime};
++    use std::path::{Path, PathBuf};
++
++    /// Jars built into the APK (assets/java/): the Fabric boot code and a hello mod.
++    pub struct Assets {
++        pub bridge_jar: Vec<u8>,
++        pub hello_jar: Vec<u8>,
++    }
++
++    pub fn start(home: &Path, assets: Assets) {
++        let home = home.to_path_buf();
++        // Off the startup path, and on a thread that never exits: the thread that creates a VM
++        // is its main thread.
++        let spawned = std::thread::Builder::new().name("java-bridge".into()).spawn(move || {
++            if let Err(message) = run(&home, assets) {
++                log::error!("Java bridge: {message}");
++            }
++            loop {
++                std::thread::park();
++            }
++        });
++        if let Err(e) = spawned {
++            log::error!("Java bridge: cannot start its thread: {e}");
++        }
++    }
++
++    /// Mod jars in `dir` and, `depth` folder levels down, in its sub-folders (mods are often
++    /// kept in a folder of their own).
++    fn jars_in(dir: &Path, depth: u32) -> Vec<PathBuf> {
++        let mut found = Vec::new();
++        if let Ok(entries) = std::fs::read_dir(dir) {
++            for entry in entries.flatten() {
++                let path = entry.path();
++                if path.is_dir() {
++                    if depth > 0 {
++                        found.extend(jars_in(&path, depth - 1));
++                    }
++                } else if path.extension().is_some_and(|x| x == "jar") {
++                    found.push(path);
++                }
++            }
++        }
++        found
++    }
++
++    fn has_jars(dir: &Path) -> bool {
++        !jars_in(dir, 2).is_empty()
++    }
++
++    /// Physical memory in MiB, from /proc/meminfo.
++    fn total_ram_mb() -> u32 {
++        std::fs::read_to_string("/proc/meminfo")
++            .ok()
++            .and_then(|t| t.lines().find(|l| l.starts_with("MemTotal:")).map(str::to_owned))
++            .and_then(|l| l.split_whitespace().nth(1).and_then(|kb| kb.parse::<u64>().ok()))
++            .map(|kb| (kb / 1024) as u32)
++            .unwrap_or(3072)
++    }
++
++    fn run(home: &Path, assets: Assets) -> Result<(), String> {
++        let mods_dir = home.join("horizon-mods");
++        if !has_jars(&mods_dir) {
++            let names: Vec<String> = std::fs::read_dir(&mods_dir)
++                .map(|d| {
++                    d.flatten()
++                        .take(20)
++                        .map(|e| {
++                            let name = e.file_name().to_string_lossy().into_owned();
++                            if e.path().is_dir() { name + "/" } else { name }
++                        })
++                        .collect()
++                })
++                .unwrap_or_default();
++            log::info!(
++                "Java bridge: no mod jars in {} (first {} entries: {names:?}); staying off",
++                mods_dir.display(),
++                names.len()
++            );
++            return Ok(());
++        }
++        if assets.bridge_jar.is_empty() {
++            return Err("this APK carries no bridge jar (build it with --java-mods)".into());
++        }
++        // A start that never finished last time (a crash or a freeze) skips this run once, so
++        // one bad start cannot lock the game out of Java mods for good, nor loop.
++        let guard = home.join("java-bridge.starting");
++        if guard.exists() {
++            let _ = std::fs::remove_file(&guard);
++            return Err("the last start did not finish; skipping this run (the next start tries again)".into());
++        }
++        let _ = std::fs::write(&guard, b"");
++        let result = boot(home, &mods_dir, assets);
++        let _ = std::fs::remove_file(&guard);
++        result
++    }
++
++    fn boot(home: &Path, mods_dir: &Path, assets: Assets) -> Result<(), String> {
++        let runtime = match find_runtime(Some(home)) {
++            Some(runtime) => runtime,
++            None => install_runtime(home)?,
++        };
++        let lib_dir = home.join("java-lib");
++        let mut progress = |_: u64| {};
++        let mut classpath: Vec<PathBuf> = Vec::new();
++        let bridge_jar = lib_dir.join("horizon-bridge.jar");
++        std::fs::create_dir_all(&lib_dir).map_err(|e| e.to_string())?;
++        std::fs::write(&bridge_jar, &assets.bridge_jar).map_err(|e| e.to_string())?;
++        classpath.push(bridge_jar);
++        let java_artifacts = horizon_client::official_install::ensure_java_artifacts(home)
++            .map_err(|error| format!("Minecraft Java classes are not available: {error}"))?;
++        classpath.extend(java_artifacts.libraries.iter().cloned());
++        if let Some(mappings) = &java_artifacts.intermediary_mappings {
++            classpath.push(mappings.clone());
++        }
++        classpath.extend(
++            fabric::ensure(&lib_dir, &fabric::loader_libs(), &mut progress)
++                .map_err(|e| format!("Fabric Loader jars not available: {e}"))?,
++        );
++        // Mods Fabric adds itself: the hello mod, and Fabric API unless horizon-mods has its own.
++        let mut add_mods: Vec<PathBuf> = Vec::new();
++        if !assets.hello_jar.is_empty() {
++            let hello = lib_dir.join("horizon-hello.jar");
++            std::fs::write(&hello, &assets.hello_jar).map_err(|e| e.to_string())?;
++            add_mods.push(hello);
++        }
++        let mod_jars = jars_in(mods_dir, 2);
++        log::info!("Java bridge: {} mod jar(s) in horizon-mods", mod_jars.len());
++        // Fabric reads the top level of horizon-mods itself; jars in sub-folders are added by path.
++        add_mods.extend(mod_jars.iter().filter(|jar| jar.parent() != Some(mods_dir)).cloned());
++        let has_own_api = mod_jars
++            .iter()
++            .any(|jar| jar.file_name().is_some_and(|n| n.to_string_lossy().starts_with("fabric-api")));
++        if !has_own_api {
++            match fabric::ensure(&lib_dir, &fabric::api(), &mut progress) {
++                Ok(api) => add_mods.extend(api),
++                Err(e) => log::warn!("Java bridge: Fabric API not available, starting without it: {e}"),
++            }
++        }
++        let tmp_dir = home.join("java-tmp");
++        let game_dir = home.join("java-game");
++        let _ = std::fs::create_dir_all(&tmp_dir);
++        let _ = std::fs::create_dir_all(&game_dir);
++        let client_jar = java_artifacts.client_jar.to_string_lossy().into_owned();
++
++        let heap_mb = horizon_jvm_host::android_heap_limit_mb(total_ram_mb());
++        let mut config = JvmConfig::new(runtime);
++        config.classpath = classpath;
++        config.tmp_dir = Some(tmp_dir);
++        config.max_heap_mb = heap_mb;
++        // A phone has no use for G1's footprint.
++        config.extra_options.push("-XX:+UseSerialGC".into());
++        if !add_mods.is_empty() {
++            let joined = add_mods.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join(":");
++            config.extra_options.push(format!("-Dfabric.addMods={joined}"));
++        }
++        let host = JvmHost::start(&config).map_err(|e| e.to_string())?;
++        let version = host.system_property("java.version").map_err(|e| e.to_string())?;
++        log::info!("Java bridge: VM up, Java {} (heap {heap_mb} MB)", version.unwrap_or_default());
++
++        let lines = host
++            .call_static_strings(
++                "dev/horizon/bridge/MiniBoot",
++                "start",
++                &[
++                    &mods_dir.to_string_lossy(),
++                    &game_dir.to_string_lossy(),
++                    "26.3",
++                    &client_jar,
++                ],
++            )
++            .map_err(|e| e.to_string())?;
++        if lines.first().is_some_and(|l| l.starts_with("ERROR")) {
++            for line in lines[0].lines() {
++                log::error!("Java bridge: Fabric: {}", line.trim_start_matches("ERROR "));
++            }
++            return Err("Fabric Loader did not start".into());
++        }
++        for line in &lines {
++            log::info!("Java bridge: Fabric: {line}");
++        }
++        Ok(())
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    fn install_runtime(home: &Path) -> Result<PathBuf, String> {
++        use horizon_jvm_host::installer;
++        let mut next_log = 0u64;
++        installer::ensure_runtime(home, &installer::OPENJDK25_ANDROID_ARM64, &mut |bytes| {
++            if bytes >= next_log {
++                log::info!("Java bridge: downloaded {} MB of the Java runtime", bytes / 1_000_000);
++                next_log = bytes + 10_000_000;
++            }
++        })
++        .map_err(|e| e.to_string())
++    }
++
++    #[cfg(not(target_arch = "aarch64"))]
++    fn install_runtime(_home: &Path) -> Result<PathBuf, String> {
++        Err("no Java 25 runtime is published for this CPU (arm64 only)".into())
++    }
++}
+diff --git a/crates/horizon-client/src/official_install.rs b/crates/horizon-client/src/official_install.rs
+index 69ff64c..f288072 100644
+--- a/crates/horizon-client/src/official_install.rs
++++ b/crates/horizon-client/src/official_install.rs
+@@ -18,6 +18,8 @@ mod cache_input;
+ 
+ const CATALOG: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+ const LOCK: &str = include_str!("../../../research-lock.json");
++const MAX_JAVA_LIBRARY_COUNT: usize = 512;
++const MAX_JAVA_LIBRARY_BYTES: u64 = 512 * 1024 * 1024;
+ static INSTALLATION: Mutex<()> = Mutex::new(());
+ static DOWNLOAD_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
+ 
+@@ -117,12 +119,15 @@ fn official_url(text: &str) -> Result<()> {
+                 "piston-meta.mojang.com"
+                     | "piston-data.mojang.com"
+                     | "resources.download.minecraft.net"
++                    | "libraries.minecraft.net"
++                    | "repo.maven.apache.org"
++                    | "maven.fabricmc.net"
+                     | "launcher.mojang.com"
+                     | "launchermeta.mojang.com"
+             )
+         )
+     {
+-        return Err("Download URL is not an official Mojang HTTPS endpoint".into());
++        return Err("Download URL is not an allowed official HTTPS endpoint".into());
+     }
+     Ok(())
+ }
+@@ -340,6 +345,173 @@ fn validate_manifest(bytes: &[u8], checksum: &str, version: &str, pins: &Value)
+     Ok(manifest)
+ }
+ 
++/// Verified Minecraft files needed by Fabric's classloader. The client jar and game libraries
++/// are downloaded on demand into the app's private files directory, not bundled in the APK.
++pub struct JavaArtifacts {
++    pub client_jar: PathBuf,
++    pub libraries: Vec<PathBuf>,
++    /// None when Fabric publishes no intermediary mappings for this version (unobfuscated
++    /// Minecraft): the client jar already uses its final names and needs no remapping.
++    pub intermediary_mappings: Option<PathBuf>,
++}
++
++fn java_library_downloads(manifest: &Value, root: &Path) -> Result<Vec<Download>> {
++    let libraries = manifest["libraries"]
++        .as_array()
++        .ok_or("Minecraft version metadata has no libraries")?;
++    let mut files = Vec::new();
++    let mut paths = HashSet::new();
++    let mut total_bytes = 0u64;
++    for library in libraries {
++        let Some(artifact) = library.get("downloads").and_then(|d| d.get("artifact")) else {
++            continue;
++        };
++        let name = library["name"]
++            .as_str()
++            .ok_or("Minecraft library has no name")?;
++        // Native/classifier artifacts are platform-specific binaries, not JVM classpath jars.
++        if name.split(':').count() != 3 {
++            continue;
++        }
++        let relative = relative(
++            artifact["path"]
++                .as_str()
++                .ok_or("Minecraft library has no artifact path")?,
++        )?;
++        let destination = root.join("libraries").join(relative);
++        if !paths.insert(destination.clone()) {
++            return Err(format!(
++                "Duplicate Minecraft library path: {}",
++                destination.display()
++            )
++            .into());
++        }
++        let file = Download::from(artifact, destination)?;
++        total_bytes = total_bytes
++            .checked_add(file.size)
++            .ok_or("Minecraft libraries exceed the Java classpath size limit")?;
++        if files.len() >= MAX_JAVA_LIBRARY_COUNT || total_bytes > MAX_JAVA_LIBRARY_BYTES {
++            return Err("Minecraft libraries exceed the Java classpath download limits".into());
++        }
++        files.push(file);
++    }
++    Ok(files)
++}
++
++fn intermediary_mapping_download(version: &str, path: PathBuf) -> Result<Download> {
++    let url = format!(
++        "https://maven.fabricmc.net/net/fabricmc/intermediary/{version}/intermediary-{version}-v2.jar"
++    );
++    official_url(&url)?;
++    let checksum_url = format!("{url}.sha1");
++    let checksum = String::from_utf8(metadata_bytes(&checksum_url)?)?;
++    let sha1 = checksum
++        .split_whitespace()
++        .next()
++        .ok_or("Fabric intermediary mappings have no checksum")?
++        .to_ascii_lowercase();
++    if sha1.len() != 40 || !sha1.bytes().all(|c| c.is_ascii_hexdigit()) {
++        return Err("Invalid Fabric intermediary mapping checksum".into());
++    }
++
++    let size = agent()
++        .head(&url)
++        .call()?
++        .header("Content-Length")
++        .ok_or("Fabric intermediary mappings have no content length")?
++        .parse::<u64>()?;
++    if size == 0 || size > 128 * 1024 * 1024 {
++        return Err("Fabric intermediary mappings exceed the download size limit".into());
++    }
++    Ok(Download {
++        url,
++        sha1,
++        size,
++        path,
++    })
++}
++
++/// Downloads and verifies the pinned Minecraft client jar and its Java libraries for Fabric.
++/// Existing files are reused only when both their size and SHA-1 match Mojang's signed metadata.
++pub fn ensure_java_artifacts(home: &Path) -> Result<JavaArtifacts> {
++    let _guard = INSTALLATION.lock().unwrap_or_else(|e| e.into_inner());
++    let version = horizon_core::VANILLA_VERSION;
++    let pins: Value = serde_json::from_str(LOCK)?;
++    let pins = &pins["minecraft"];
++    let catalog = json(CATALOG)?;
++    let entry = catalog["versions"]
++        .as_array()
++        .and_then(|versions| versions.iter().find(|item| item["id"] == version))
++        .ok_or("Pinned Minecraft version is not listed by Mojang")?;
++    let checksum = entry["sha1"]
++        .as_str()
++        .ok_or("Missing version metadata hash")?;
++    let manifest_url = entry["url"]
++        .as_str()
++        .ok_or("Missing version metadata URL")?;
++    official_url(manifest_url)?;
++    let manifest = validate_manifest(&metadata_bytes(manifest_url)?, checksum, version, pins)?;
++
++    let root = home.join("java-game").join(version);
++    let client = Download::from(&manifest["downloads"]["client"], root.join("client.jar"))?;
++    let libraries = java_library_downloads(&manifest, &root)?;
++    let intermediary = match intermediary_mapping_download(version, root.join("intermediary.jar")) {
++        Ok(download) => Some(download),
++        Err(error) if error.to_string().contains("status code 404") => {
++            log::info!(
++                "Minecraft {version}: Fabric publishes no intermediary mappings for this version; using the client jar as is"
++            );
++            None
++        }
++        Err(error) => return Err(error),
++    };
++    let library_count = libraries.len();
++    let has_mappings = intermediary.is_some();
++    let mut files = Vec::with_capacity(library_count + 2);
++    files.push(client);
++    files.extend(libraries);
++    files.extend(intermediary);
++    log::info!(
++        "Minecraft {version}: verifying client.jar and {} Java libraries{} for Fabric",
++        library_count,
++        if has_mappings { " and intermediary mappings" } else { "" }
++    );
++
++    let next = AtomicUsize::new(0);
++    let error = Mutex::new(None);
++    std::thread::scope(|scope| {
++        for _ in 0..4 {
++            scope.spawn(|| {
++                loop {
++                    if error.lock().unwrap().is_some() {
++                        break;
++                    }
++                    let index = next.fetch_add(1, Ordering::Relaxed);
++                    let Some(file) = files.get(index) else {
++                        break;
++                    };
++                    if let Err(failure) = file.get() {
++                        *error.lock().unwrap() = Some(failure.to_string());
++                        break;
++                    }
++                }
++            });
++        }
++    });
++    if let Some(error) = error.into_inner().unwrap() {
++        return Err(error.into());
++    }
++
++    Ok(JavaArtifacts {
++        client_jar: files[0].path.clone(),
++        libraries: files[1..=library_count]
++            .iter()
++            .map(|file| file.path.clone())
++            .collect(),
++        intermediary_mappings: has_mappings.then(|| files[library_count + 1].path.clone()),
++    })
++}
++
+ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + Sync) -> Result<()> {
+     let _guard = INSTALLATION.lock().unwrap_or_else(|e| e.into_inner());
+     let report = |stage, done, total| progress(InstallProgress { stage, done, total });
+@@ -538,6 +710,88 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
+ mod tests {
+     use super::*;
+ 
++    fn library(name: &str, path: &str, url: &str, size: u64) -> Value {
++        serde_json::json!({
++            "name": name,
++            "downloads": {
++                "artifact": {
++                    "path": path,
++                    "url": url,
++                    "sha1": "a".repeat(40),
++                    "size": size
++                }
++            }
++        })
++    }
++
++    #[test]
++    fn java_classpath_keeps_verified_jars_and_skips_native_classifiers() {
++        let root = Path::new("/private/java-game/26.3");
++        assert!(
++            official_url(
++                "https://maven.fabricmc.net/net/fabricmc/intermediary/26.3/intermediary-26.3-v2.jar"
++            )
++            .is_ok()
++        );
++        let manifest = serde_json::json!({
++            "libraries": [
++                library(
++                    "com.google.guava:guava:33.4.8",
++                    "com/google/guava/guava/33.4.8/guava-33.4.8.jar",
++                    "https://libraries.minecraft.net/com/google/guava/guava/33.4.8/guava-33.4.8.jar",
++                    1024
++                ),
++                library(
++                    "org.lwjgl:lwjgl:3.3.3:natives-linux",
++                    "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-linux.jar",
++                    "https://libraries.minecraft.net/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-linux.jar",
++                    2048
++                )
++            ]
++        });
++
++        let files = java_library_downloads(&manifest, root).unwrap();
++        assert_eq!(files.len(), 1);
++        assert_eq!(
++            files[0].path,
++            root.join("libraries/com/google/guava/guava/33.4.8/guava-33.4.8.jar")
++        );
++    }
++
++    #[test]
++    fn java_classpath_rejects_unsafe_paths_unknown_hosts_and_excessive_downloads() {
++        let root = Path::new("/private/java-game/26.3");
++        let unsafe_path = serde_json::json!({
++            "libraries": [library(
++                "org.example:library:1",
++                "../library.jar",
++                "https://libraries.minecraft.net/library.jar",
++                1
++            )]
++        });
++        assert!(java_library_downloads(&unsafe_path, root).is_err());
++
++        let unknown_host = serde_json::json!({
++            "libraries": [library(
++                "org.example:library:1",
++                "library.jar",
++                "https://example.invalid/library.jar",
++                1
++            )]
++        });
++        assert!(java_library_downloads(&unknown_host, root).is_err());
++
++        let oversized = serde_json::json!({
++            "libraries": [library(
++                "org.example:library:1",
++                "library.jar",
++                "https://libraries.minecraft.net/library.jar",
++                MAX_JAVA_LIBRARY_BYTES + 1
++            )]
++        });
++        assert!(java_library_downloads(&oversized, root).is_err());
++    }
++
+     struct CacheHome(PathBuf);
+     impl CacheHome {
+         fn path(&self) -> &Path {
+diff --git a/crates/horizon-jvm-host/Cargo.toml b/crates/horizon-jvm-host/Cargo.toml
+new file mode 100644
+index 0000000..fcded13
+--- /dev/null
++++ b/crates/horizon-jvm-host/Cargo.toml
+@@ -0,0 +1,26 @@
++[package]
++name = "horizon-jvm-host"
++version = "0.1.0"
++edition.workspace = true
++license.workspace = true
++description = "Hosts one in-process Java VM (a downloaded OpenJDK 25 runtime, dlopen'd at run time) for Horizon's optional Java mod bridge. Works on Linux, Windows and Android."
++publish = false
++
++[dependencies]
++jni = { version = "0.21", features = ["invocation"] }
++log = "0.4"
++libloading = "0.8"
++# `installer`: downloads, checks and unpacks a Java runtime into the app's files directory.
++ureq = { version = "2", default-features = false, features = ["tls"], optional = true }
++sha2 = { version = "0.10", optional = true }
++lzma-rs = { version = "0.3", optional = true }
++tar = { version = "0.4", default-features = false, optional = true }
++
++[dev-dependencies]
++sha2 = "0.10"
++
++[features]
++installer = ["dep:ureq", "dep:sha2", "dep:lzma-rs", "dep:tar"]
++
++[lints]
++workspace = true
+diff --git a/crates/horizon-jvm-host/fabric-api.tsv b/crates/horizon-jvm-host/fabric-api.tsv
+new file mode 100644
+index 0000000..61fbebb
+--- /dev/null
++++ b/crates/horizon-jvm-host/fabric-api.tsv
+@@ -0,0 +1,3 @@
++# Fabric API, pinned by SHA-256 (copied from github.com/iaxivers/horizon-java-bridge, MIT; not re-derived).
++# Added to every Fabric start unless horizon-mods holds its own fabric-api jar. file<TAB>url<TAB>sha256.
++fabric-api-0.165.0+26.3.jar	https://maven.fabricmc.net/net/fabricmc/fabric-api/fabric-api/0.165.0+26.3/fabric-api-0.165.0+26.3.jar	18442e2ad466d6ef41c37dbb4cb68495e6ca6658b1f1ee9be76143d155ef2c88
+diff --git a/crates/horizon-jvm-host/fabric-libs.tsv b/crates/horizon-jvm-host/fabric-libs.tsv
+new file mode 100644
+index 0000000..1a928c9
+--- /dev/null
++++ b/crates/horizon-jvm-host/fabric-libs.tsv
+@@ -0,0 +1,12 @@
++# Fabric Loader 0.20.1 and its libraries, pinned by SHA-256. file<TAB>url<TAB>sha256.
++# Fabric Loader pins copied from github.com/iaxivers/horizon-java-bridge (MIT); Guava pins verified
++# from Maven Central. Read by the app (src/fabric.rs) and by tools/android_build.py.
++fabric-loader-0.20.1.jar	https://maven.fabricmc.net/net/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar	d0c5a082e07410aaff9de7ab196aa6b4236002870f9ba3ad5c1260fcce5110ad
++asm-9.10.1.jar	https://maven.fabricmc.net/org/ow2/asm/asm/9.10.1/asm-9.10.1.jar	ed825d10ab1399c8c0cb669e688cf0c8c82629b4c8399b58352b68e92ca10fcb
++asm-analysis-9.10.1.jar	https://maven.fabricmc.net/org/ow2/asm/asm-analysis/9.10.1/asm-analysis-9.10.1.jar	dede75a21306b65974ecd8f87114ff6970f09fb794157a4ca09ab25c888c2bfc
++asm-commons-9.10.1.jar	https://maven.fabricmc.net/org/ow2/asm/asm-commons/9.10.1/asm-commons-9.10.1.jar	6d0abefb7cbf972ea16edb37ec14835372505063a45f976ab7ea889ed9497895
++asm-tree-9.10.1.jar	https://maven.fabricmc.net/org/ow2/asm/asm-tree/9.10.1/asm-tree-9.10.1.jar	3dfb0d5b6a106cd40b5b250e39935fbf2f927f4477546a5369a3ac609cf0506b
++asm-util-9.10.1.jar	https://maven.fabricmc.net/org/ow2/asm/asm-util/9.10.1/asm-util-9.10.1.jar	1bb99d091fba2597dc6d51193e9bbcf0d8447e7ed96bd8f0198b18152f09655c
++sponge-mixin-0.17.5+mixin.0.8.7.jar	https://maven.fabricmc.net/net/fabricmc/sponge-mixin/0.17.5+mixin.0.8.7/sponge-mixin-0.17.5+mixin.0.8.7.jar	03f0065023bfc3045d71bfb99872451d9ad5a0800a5a0dac34ab8c7d5c134f5d
++guava-33.4.8-android.jar	https://repo.maven.apache.org/maven2/com/google/guava/guava/33.4.8-android/guava-33.4.8-android.jar	a1f8a4bafe5a77232d333356843e194599b30837574a7f4be1063daaaaab102c
++failureaccess-1.0.3.jar	https://repo.maven.apache.org/maven2/com/google/guava/failureaccess/1.0.3/failureaccess-1.0.3.jar	cbfc3906b19b8f55dd7cfd6dfe0aa4532e834250d7f080bd8d211a3e246b59cb
+diff --git a/crates/horizon-jvm-host/java/bridge/META-INF/services/net.fabricmc.loader.impl.game.GameProvider b/crates/horizon-jvm-host/java/bridge/META-INF/services/net.fabricmc.loader.impl.game.GameProvider
+new file mode 100644
+index 0000000..8e34913
+--- /dev/null
++++ b/crates/horizon-jvm-host/java/bridge/META-INF/services/net.fabricmc.loader.impl.game.GameProvider
+@@ -0,0 +1 @@
++dev.horizon.bridge.MiniGameProvider
+diff --git a/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniBoot.java b/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniBoot.java
+new file mode 100644
+index 0000000..a6c7645
+--- /dev/null
++++ b/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniBoot.java
+@@ -0,0 +1,159 @@
++package dev.horizon.bridge;
++
++import java.io.File;
++import java.io.IOException;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.Paths;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.function.Consumer;
++
++import net.fabricmc.api.ClientModInitializer;
++import net.fabricmc.api.EnvType;
++import net.fabricmc.api.ModInitializer;
++import net.fabricmc.loader.api.ModContainer;
++import net.fabricmc.loader.api.entrypoint.EntrypointContainer;
++import net.fabricmc.loader.impl.FabricLoaderImpl;
++import net.fabricmc.loader.impl.launch.knot.Knot;
++
++/**
++ * Starts Fabric Loader inside Horizon's JVM on Android and runs the mods' entrypoints. Called from
++ * Rust (horizon-jvm-host) once the VM is up. Fabric can resolve Minecraft classes from the verified
++ * client jar, but Horizon has not yet wired Minecraft APIs into its native world and renderer.
++ *
++ * <p>Every entrypoint runs on its own: one mod that throws is reported and the others still run
++ * (before, the first failure aborted the whole start and hid the list of loaded mods). The
++ * {@code client} entrypoints are off by default, because they need a running Minecraft client that
++ * Horizon does not provide; creating an empty file named {@value #CLIENT_FLAG} in the mods folder
++ * (or starting with {@code -Dhorizon.bridge.client=true}) turns them on to see what fails.
++ *
++ * <p>Adapted from FabricBoot in github.com/iaxivers/horizon-java-bridge (MIT, Copyright (c) 2026
++ * Ludovic Marie and the Horizon contributors).
++ */
++public final class MiniBoot {
++    /** File in the mods folder that turns the {@code client} entrypoints on. */
++    static final String CLIENT_FLAG = "client-entrypoints.on";
++
++    private MiniBoot() {}
++
++    /**
++     * @param args {modsDir, gameDir, gameVersion, clientJar}
++     * @return one line per loaded mod ("id version"), then one "entrypoint ..." line per entrypoint
++     *     run, a "summary ..." line and the "proof ..." lines; a single line starting with "ERROR"
++     *     (the cause chain and first frames, one per line) when Fabric itself fails to start
++     */
++    public static String[] start(String[] args) {
++        try {
++            return run(args[0], args[1], args[2], args[3]);
++        } catch (Throwable t) {
++            return new String[] {"ERROR " + describe(t)};
++        }
++    }
++
++    private static String[] run(String modsDir, String gameDir, String version, String clientJar) throws Exception {
++        long began = System.nanoTime();
++        Path game = Paths.get(gameDir).toAbsolutePath();
++        Files.createDirectories(game);
++        Files.createDirectories(Paths.get(modsDir));
++        Path client = Paths.get(clientJar).toAbsolutePath().normalize();
++        if (!Files.isRegularFile(client)) {
++            throw new IOException("Verified Minecraft client jar is missing: " + client);
++        }
++
++        System.setProperty("fabric.skipMcProvider", "true");
++        System.setProperty("fabric.modsFolder", modsDir);
++        System.setProperty("fabric.noGui", "true");
++        System.setProperty("java.awt.headless", "true");
++        MiniGameProvider.version = version;
++        MiniGameProvider.gameJar = client;
++        MiniGameProvider.gameDir = game;
++        List<Path> parent = new ArrayList<>();
++        for (String entry : System.getProperty("java.class.path").split(File.pathSeparator)) {
++            if (!entry.isEmpty()) parent.add(Paths.get(entry).toAbsolutePath().normalize());
++        }
++        MiniGameProvider.parentClassPath = parent;
++
++        Knot knot = new Knot(EnvType.CLIENT);
++        knot.init(new String[0]);
++        FabricLoaderImpl loader = FabricLoaderImpl.INSTANCE;
++        loader.prepareModInit(game, null);
++
++        List<String> lines = new ArrayList<>();
++        for (ModContainer mod : loader.getAllMods()) {
++            lines.add(mod.getMetadata().getId() + " " + mod.getMetadata().getVersion().getFriendlyString());
++        }
++
++        int[] main = invoke(loader, "main", ModInitializer.class, ModInitializer::onInitialize, lines);
++        boolean clientOn = clientEntrypointsEnabled(Paths.get(modsDir));
++        int[] clientRun = {0, 0};
++        if (clientOn) {
++            clientRun = invoke(loader, "client", ClientModInitializer.class,
++                    ClientModInitializer::onInitializeClient, lines);
++        }
++
++        Runtime rt = Runtime.getRuntime();
++        long usedMb = (rt.totalMemory() - rt.freeMemory()) >> 20;
++        long maxMb = rt.maxMemory() >> 20;
++        lines.add("summary main ok=" + main[0] + " failed=" + main[1]
++                + (clientOn ? " client ok=" + clientRun[0] + " failed=" + clientRun[1] : " client off")
++                + " heap=" + usedMb + "/" + maxMb + " MB, " + ((System.nanoTime() - began) / 1_000_000) + " ms");
++        String ran = System.getProperty("horizon.hello.ran");
++        lines.add("proof horizon_hello ran=" + (ran == null ? "no" : ran));
++        return lines.toArray(new String[0]);
++    }
++
++    private static boolean clientEntrypointsEnabled(Path modsDir) {
++        return Boolean.getBoolean("horizon.bridge.client") || Files.isRegularFile(modsDir.resolve(CLIENT_FLAG));
++    }
++
++    /**
++     * Runs the {@code key} entrypoints one by one; a failure (any Throwable, including a missing
++     * Minecraft class) is reported for that mod and does not stop the next one.
++     *
++     * @return {succeeded, failed}
++     */
++    private static <T> int[] invoke(FabricLoaderImpl loader, String key, Class<T> type,
++            Consumer<? super T> call, List<String> lines) {
++        List<EntrypointContainer<T>> containers;
++        try {
++            containers = loader.getEntrypointContainers(key, type);
++        } catch (Throwable t) {
++            lines.add("entrypoint " + key + " failed to resolve: " + describe(t));
++            return new int[] {0, 1};
++        }
++        int ok = 0;
++        int failed = 0;
++        for (EntrypointContainer<T> container : containers) {
++            String id = "?";
++            try {
++                id = container.getProvider().getMetadata().getId();
++                call.accept(container.getEntrypoint());
++                ok++;
++                lines.add("entrypoint " + key + " ok " + id);
++            } catch (Throwable t) {
++                failed++;
++                lines.add("entrypoint " + key + " failed " + id + ": " + describe(t));
++            }
++        }
++        return new int[] {ok, failed};
++    }
++
++    private static String describe(Throwable t) {
++        StringBuilder text = new StringBuilder();
++        Throwable current = t;
++        int depth = 0;
++        while (current != null && depth < 6) {
++            if (depth > 0) text.append("\ncaused by ");
++            text.append(current);
++            StackTraceElement[] frames = current.getStackTrace();
++            for (int i = 0; i < Math.min(frames.length, depth == 0 ? 6 : 12); i++) {
++                text.append("\n    at ").append(frames[i]);
++            }
++            if (current.getCause() == current) break;
++            current = current.getCause();
++            depth++;
++        }
++        return text.toString();
++    }
++}
+diff --git a/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniGameProvider.java b/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniGameProvider.java
+new file mode 100644
+index 0000000..6c19cf0
+--- /dev/null
++++ b/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniGameProvider.java
+@@ -0,0 +1,169 @@
++package dev.horizon.bridge;
++
++import java.nio.file.Path;
++import java.nio.file.Paths;
++import java.util.ArrayList;
++import java.util.Collection;
++import java.util.Collections;
++import java.util.EnumSet;
++import java.util.List;
++import java.util.Set;
++
++import net.fabricmc.loader.impl.game.GameProvider;
++import net.fabricmc.loader.impl.game.GameProviderHelper;
++import net.fabricmc.loader.impl.game.patch.GameTransformer;
++import net.fabricmc.loader.impl.FabricLoaderImpl;
++import net.fabricmc.loader.impl.launch.FabricLauncher;
++import net.fabricmc.loader.impl.launch.MappingConfiguration;
++import net.fabricmc.loader.impl.metadata.BuiltinModMetadata;
++import net.fabricmc.loader.impl.util.Arguments;
++
++/**
++ * Fabric Loader's view of Horizon on Android: the game's verified client jar and Java
++ * libraries are exposed to mod classloaders, while Horizon itself remains the running game.
++ * {@link MiniBoot} calls Fabric entrypoints after loader initialization.
++ *
++ * <p>Adapted from HorizonGameProvider in github.com/iaxivers/horizon-java-bridge (MIT,
++ * Copyright (c) 2026 Ludovic Marie and the Horizon contributors), without the game bootstrap.
++ * Found by Fabric Loader's ServiceLoader (META-INF/services in the bridge jar) once
++ * {@code fabric.skipMcProvider} turns off its own Minecraft provider.
++ */
++public final class MiniGameProvider implements GameProvider {
++    static String version = "26.3";
++    static Path gameJar;
++    static Path gameDir = Paths.get(".");
++    static List<Path> parentClassPath = Collections.emptyList();
++
++    private final GameTransformer transformer = new GameTransformer();
++    private final Arguments arguments = new Arguments();
++
++    @Override
++    public String getGameId() {
++        return "minecraft";
++    }
++
++    @Override
++    public String getGameName() {
++        return "Minecraft (Horizon)";
++    }
++
++    @Override
++    public String getRawGameVersion() {
++        return version;
++    }
++
++    @Override
++    public String getNormalizedGameVersion() {
++        return version;
++    }
++
++    @Override
++    public Collection<BuiltinMod> getBuiltinMods() {
++        BuiltinModMetadata.Builder metadata = new BuiltinModMetadata.Builder(getGameId(), version)
++                .setName("Minecraft")
++                .setDescription("Minecraft " + version + ", run by Horizon");
++        return Collections.singletonList(new BuiltinMod(Collections.singletonList(gameJar), metadata.build()));
++    }
++
++    @Override
++    public String getEntrypoint() {
++        return "dev.horizon.bridge.MiniBoot";
++    }
++
++    @Override
++    public Path getLaunchDirectory() {
++        return gameDir;
++    }
++
++    @Override
++    public boolean requiresUrlClassLoader() {
++        return false;
++    }
++
++    @Override
++    public Set<BuiltinTransform> getBuiltinTransforms(String className) {
++        boolean game = className.startsWith("net.minecraft.") || className.startsWith("com.mojang.");
++        return game
++                ? EnumSet.of(BuiltinTransform.WIDEN_ALL_PACKAGE_ACCESS, BuiltinTransform.CLASS_TWEAKS)
++                : EnumSet.of(BuiltinTransform.STRIP_ENVIRONMENT);
++    }
++
++    @Override
++    public boolean isEnabled() {
++        return gameJar != null;
++    }
++
++    @Override
++    public boolean locateGame(FabricLauncher launcher, String[] args) {
++        arguments.parse(args);
++        if (gameJar == null || !gameJar.toFile().isFile()) {
++            return false;
++        }
++        FabricLoaderImpl.INSTANCE.getObjectShare().put("fabric-loader:inputGameJar", gameJar);
++        FabricLoaderImpl.INSTANCE.getObjectShare().put(
++                "fabric-loader:inputGameJars",
++                Collections.unmodifiableList(new ArrayList<>(Collections.singletonList(gameJar))));
++        return true;
++    }
++
++    @Override
++    public void initialize(FabricLauncher launcher) {
++        launcher.setValidParentClassPath(parentClassPath);
++        // Unobfuscated Minecraft (no intermediary mappings on the classpath) keeps its final names:
++        // the client jar is used as is, with nothing to remap.
++        boolean hasMappings = MiniGameProvider.class.getClassLoader().getResource("mappings/mappings.tiny") != null;
++        if (hasMappings) {
++            MappingConfiguration mappings = launcher.getMappingConfiguration();
++            if (!mappings.getRuntimeNamespace().equals(MappingConfiguration.INTERMEDIARY_NAMESPACE)) {
++                throw new IllegalStateException("Fabric intermediary mappings are unavailable");
++            }
++            Path remapped = GameProviderHelper.deobfuscate(
++                    Collections.singletonMap("client", gameJar),
++                    MappingConfiguration.OFFICIAL_NAMESPACE,
++                    getGameId(),
++                    getNormalizedGameVersion(),
++                    gameDir,
++                    launcher).get("client");
++            if (remapped == null) {
++                throw new IllegalStateException("Fabric did not provide a remapped Minecraft client jar");
++            }
++            gameJar = remapped;
++        }
++        transformer.locateEntrypoints(launcher, new ArrayList<>(Collections.singletonList(gameJar)));
++    }
++
++    @Override
++    public GameTransformer getEntrypointTransformer() {
++        return transformer;
++    }
++
++    @Override
++    public void unlockClassPath(FabricLauncher launcher) {
++        launcher.addToClassPath(gameJar);
++    }
++
++    @Override
++    public void launch(ClassLoader loader) {
++        // Horizon is the game: there is no main class to start. MiniBoot runs the entrypoints.
++    }
++
++    @Override
++    public boolean canOpenErrorGui() {
++        return false;
++    }
++
++    @Override
++    public boolean hasAwtSupport() {
++        return false;
++    }
++
++    @Override
++    public Arguments getArguments() {
++        return arguments;
++    }
++
++    @Override
++    public String[] getLaunchArguments(boolean sanitize) {
++        return new String[0];
++    }
++}
+diff --git a/crates/horizon-jvm-host/java/hello/dev/horizon/hellomod/HelloMod.java b/crates/horizon-jvm-host/java/hello/dev/horizon/hellomod/HelloMod.java
+new file mode 100644
+index 0000000..05bddf7
+--- /dev/null
++++ b/crates/horizon-jvm-host/java/hello/dev/horizon/hellomod/HelloMod.java
+@@ -0,0 +1,15 @@
++package dev.horizon.hellomod;
++
++import net.fabricmc.api.ModInitializer;
++
++/**
++ * The smallest real Fabric mod: one entrypoint that records that it ran. It is the proof that
++ * Fabric Loader found a mod jar and called its code inside Horizon on Android.
++ */
++public class HelloMod implements ModInitializer {
++    @Override
++    public void onInitialize() {
++        System.setProperty("horizon.hello.ran", "yes");
++        System.out.println("Hello from a Fabric mod inside Horizon!");
++    }
++}
+diff --git a/crates/horizon-jvm-host/java/hello/fabric.mod.json b/crates/horizon-jvm-host/java/hello/fabric.mod.json
+new file mode 100644
+index 0000000..b758f19
+--- /dev/null
++++ b/crates/horizon-jvm-host/java/hello/fabric.mod.json
+@@ -0,0 +1,15 @@
++{
++  "schemaVersion": 1,
++  "id": "horizon_hello",
++  "version": "1.0.0",
++  "name": "Horizon Hello",
++  "description": "Proof that Fabric Loader runs mods inside Horizon on Android.",
++  "environment": "*",
++  "entrypoints": {
++    "main": ["dev.horizon.hellomod.HelloMod"]
++  },
++  "depends": {
++    "fabricloader": ">=0.20",
++    "minecraft": "26.3"
++  }
++}
+diff --git a/crates/horizon-jvm-host/src/fabric.rs b/crates/horizon-jvm-host/src/fabric.rs
+new file mode 100644
+index 0000000..36b438c
+--- /dev/null
++++ b/crates/horizon-jvm-host/src/fabric.rs
+@@ -0,0 +1,48 @@
++//! Fabric Loader, its libraries and Fabric API: downloaded once, each checked against a pinned
++//! SHA-256. Feature `installer`. The pins live in `fabric-libs.tsv` and `fabric-api.tsv`, which
++//! `tools/android_build.py` also reads to build the bridge's Java side.
++
++use crate::installer::{download_file, file_sha256, InstallError};
++use std::path::{Path, PathBuf};
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Pinned {
++    pub file: String,
++    pub url: String,
++    pub sha256: String,
++}
++
++fn parse(tsv: &str) -> Vec<Pinned> {
++    tsv.lines()
++        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
++        .filter_map(|l| {
++            let mut cols = l.split('\t');
++            Some(Pinned { file: cols.next()?.into(), url: cols.next()?.into(), sha256: cols.next()?.trim().into() })
++        })
++        .collect()
++}
++
++/// Fabric Loader and the libraries it needs on the class path (ASM, Mixin, Guava).
++pub fn loader_libs() -> Vec<Pinned> {
++    parse(include_str!("../fabric-libs.tsv"))
++}
++
++/// Fabric API, the mod most Fabric mods depend on.
++pub fn api() -> Vec<Pinned> {
++    parse(include_str!("../fabric-api.tsv"))
++}
++
++/// Makes sure every item is in `dir` with the pinned hash (downloading what is missing or wrong)
++/// and returns the paths in the given order.
++pub fn ensure(dir: &Path, items: &[Pinned], progress: &mut dyn FnMut(u64)) -> Result<Vec<PathBuf>, InstallError> {
++    let mut paths = Vec::with_capacity(items.len());
++    for item in items {
++        let dest = dir.join(&item.file);
++        let good = dest.is_file() && file_sha256(&dest).map(|h| h.eq_ignore_ascii_case(&item.sha256)).unwrap_or(false);
++        if !good {
++            download_file(&item.url, &item.sha256, &dest, progress)?;
++        }
++        paths.push(dest);
++    }
++    Ok(paths)
++}
+diff --git a/crates/horizon-jvm-host/src/installer.rs b/crates/horizon-jvm-host/src/installer.rs
+new file mode 100644
+index 0000000..1fb6d45
+--- /dev/null
++++ b/crates/horizon-jvm-host/src/installer.rs
+@@ -0,0 +1,193 @@
++//! Downloads a Java runtime (`.tar.xz`), checks its SHA-256 and unpacks it. Feature `installer`.
++//!
++//! Android gives the app no way to put files in its private folder from outside, so the app
++//! fetches the runtime itself. The download is pinned by hash: a changed or tampered file is
++//! refused before anything is unpacked or run.
++
++use sha2::{Digest, Sha256};
++use std::fmt;
++use std::fs::{self, File};
++use std::io::{BufReader, BufWriter, Read, Write};
++use std::path::{Path, PathBuf};
++
++/// A runtime archive: where it is and which bytes it must be.
++#[derive(Clone, Copy, Debug)]
++pub struct RuntimeSource {
++    pub url: &'static str,
++    /// Lowercase hex SHA-256 of the `.tar.xz`.
++    pub sha256: &'static str,
++}
++
++/// OpenJDK 25.0.5 for Android arm64 (Bionic), a Pojav/Zalith-style standalone JRE
++/// (github.com/AhooraZen/PojavLauncher-OpenJDK25-Android). It includes `jdk.compiler`. It does
++/// not include `libc++_shared.so`; the app ships that one.
++pub const OPENJDK25_ANDROID_ARM64: RuntimeSource = RuntimeSource {
++    url: "https://github.com/AhooraZen/PojavLauncher-OpenJDK25-Android/releases/download/rolling-latest/jre25-arm64-20260918-release.tar.xz",
++    sha256: "7dbad2c4c5938f2bd9c2909a2194bd3ff28a54e2809b49d74b96cd3f9b9e36f4",
++};
++
++#[derive(Debug)]
++pub enum InstallError {
++    Io(std::io::Error),
++    Download(String),
++    /// The archive's hash is not the pinned one; nothing was unpacked.
++    HashMismatch { expected: String, actual: String },
++    Unpack(String),
++    /// The archive unpacked but holds no libjvm.
++    NoLibjvm,
++}
++
++impl fmt::Display for InstallError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Self::Io(e) => write!(f, "file error: {e}"),
++            Self::Download(e) => write!(f, "download failed: {e}"),
++            Self::HashMismatch { expected, actual } => {
++                write!(f, "runtime archive hash {actual} is not the pinned {expected}")
++            }
++            Self::Unpack(e) => write!(f, "unpacking failed: {e}"),
++            Self::NoLibjvm => write!(f, "the runtime archive holds no libjvm"),
++        }
++    }
++}
++
++impl std::error::Error for InstallError {}
++
++impl From<std::io::Error> for InstallError {
++    fn from(e: std::io::Error) -> Self {
++        Self::Io(e)
++    }
++}
++
++fn hex(bytes: &[u8]) -> String {
++    bytes.iter().map(|b| format!("{b:02x}")).collect()
++}
++
++/// Streams `reader` into `path`, returning the SHA-256 of what was written.
++fn save_hashed(reader: &mut dyn Read, path: &Path, progress: &mut dyn FnMut(u64)) -> Result<String, InstallError> {
++    let mut out = BufWriter::new(File::create(path)?);
++    let mut hasher = Sha256::new();
++    let mut buf = vec![0u8; 64 * 1024];
++    let mut total = 0u64;
++    loop {
++        let n = reader.read(&mut buf)?;
++        if n == 0 {
++            break;
++        }
++        hasher.update(&buf[..n]);
++        out.write_all(&buf[..n])?;
++        total += n as u64;
++        progress(total);
++    }
++    out.flush()?;
++    Ok(hex(&hasher.finalize()))
++}
++
++/// Installs the archive at `reader` into `dest` (replacing it). Split from the download so tests
++/// can feed a local archive.
++pub fn install_from_reader(
++    reader: &mut dyn Read,
++    expected_sha256: &str,
++    dest: &Path,
++    progress: &mut dyn FnMut(u64),
++) -> Result<(), InstallError> {
++    let parent = dest.parent().ok_or_else(|| InstallError::Unpack("no parent folder".into()))?;
++    fs::create_dir_all(parent)?;
++    let work = parent.join(".runtime-work");
++    let _ = fs::remove_dir_all(&work);
++    fs::create_dir_all(&work)?;
++    let result = (|| {
++        let archive = work.join("runtime.tar.xz");
++        let actual = save_hashed(reader, &archive, progress)?;
++        if !actual.eq_ignore_ascii_case(expected_sha256) {
++            return Err(InstallError::HashMismatch { expected: expected_sha256.to_owned(), actual });
++        }
++        // xz -> tar on disk (the runtime is ~160 MB unpacked), then the tar into a staging folder.
++        let tar_path = work.join("runtime.tar");
++        {
++            let mut input = BufReader::new(File::open(&archive)?);
++            let mut output = BufWriter::new(File::create(&tar_path)?);
++            lzma_rs::xz_decompress(&mut input, &mut output).map_err(|e| InstallError::Unpack(format!("{e:?}")))?;
++            output.flush()?;
++        }
++        let _ = fs::remove_file(&archive);
++        let staged = work.join("runtime");
++        fs::create_dir_all(&staged)?;
++        let mut tar = tar::Archive::new(BufReader::new(File::open(&tar_path)?));
++        tar.set_preserve_permissions(true);
++        tar.unpack(&staged).map_err(|e| InstallError::Unpack(e.to_string()))?;
++        let _ = fs::remove_file(&tar_path);
++        if crate::find_libjvm(&staged).is_none() {
++            return Err(InstallError::NoLibjvm);
++        }
++        let _ = fs::remove_dir_all(dest);
++        fs::rename(&staged, dest)?;
++        Ok(())
++    })();
++    let _ = fs::remove_dir_all(&work);
++    result
++}
++
++/// Downloads `source` and installs it into `dest`. `progress(bytes)` is called as it arrives.
++pub fn install_runtime(source: &RuntimeSource, dest: &Path, progress: &mut dyn FnMut(u64)) -> Result<(), InstallError> {
++    log::info!("downloading the Java runtime from {}", source.url);
++    let response = ureq::get(source.url).call().map_err(|e| InstallError::Download(e.to_string()))?;
++    let mut reader = response.into_reader();
++    install_from_reader(&mut reader, source.sha256, dest, progress)
++}
++
++/// The runtime's home under `app_dir` (installing it first when missing).
++pub fn ensure_runtime(app_dir: &Path, source: &RuntimeSource, progress: &mut dyn FnMut(u64)) -> Result<PathBuf, InstallError> {
++    let dest = app_dir.join("runtime/java25");
++    if crate::find_libjvm(&dest).is_some() {
++        return Ok(dest);
++    }
++    install_runtime(source, &dest, progress)?;
++    Ok(dest)
++}
++
++/// Lowercase hex SHA-256 of a file.
++pub fn file_sha256(path: &Path) -> Result<String, InstallError> {
++    let mut f = File::open(path)?;
++    let mut hasher = Sha256::new();
++    let mut buf = vec![0u8; 64 * 1024];
++    loop {
++        let n = f.read(&mut buf)?;
++        if n == 0 {
++            break;
++        }
++        hasher.update(&buf[..n]);
++    }
++    Ok(hex(&hasher.finalize()))
++}
++
++/// Saves `reader` to `dest` only if its SHA-256 is `expected_sha256` (nothing is left behind otherwise).
++pub fn install_file_from_reader(
++    reader: &mut dyn Read,
++    expected_sha256: &str,
++    dest: &Path,
++    progress: &mut dyn FnMut(u64),
++) -> Result<(), InstallError> {
++    if let Some(parent) = dest.parent() {
++        fs::create_dir_all(parent)?;
++    }
++    let part = dest.with_extension("part");
++    let result = save_hashed(reader, &part, progress).and_then(|actual| {
++        if actual.eq_ignore_ascii_case(expected_sha256) {
++            fs::rename(&part, dest).map_err(InstallError::from)
++        } else {
++            Err(InstallError::HashMismatch { expected: expected_sha256.to_owned(), actual })
++        }
++    });
++    if result.is_err() {
++        let _ = fs::remove_file(&part);
++    }
++    result
++}
++
++/// Downloads `url` to `dest`, keeping it only if its SHA-256 matches.
++pub fn download_file(url: &str, expected_sha256: &str, dest: &Path, progress: &mut dyn FnMut(u64)) -> Result<(), InstallError> {
++    log::info!("downloading {url}");
++    let response = ureq::get(url).call().map_err(|e| InstallError::Download(e.to_string()))?;
++    install_file_from_reader(&mut response.into_reader(), expected_sha256, dest, progress)
++}
+diff --git a/crates/horizon-jvm-host/src/lib.rs b/crates/horizon-jvm-host/src/lib.rs
+new file mode 100644
+index 0000000..c603f42
+--- /dev/null
++++ b/crates/horizon-jvm-host/src/lib.rs
+@@ -0,0 +1,342 @@
++//! The base of Horizon's optional Java bridge: one Java VM inside the game process.
++//!
++//! The runtime (an OpenJDK 25 `JAVA_HOME`) is never linked: `libjvm` is loaded with `dlopen` at
++//! run time, so a build without a runtime still starts and the bridge stays off. That is what
++//! makes it work on Android, where no Java is installed: the app downloads a runtime into its
++//! files directory and hands the folder to [`JvmHost::start`].
++//!
++//! Only one VM can exist per process (a JNI rule), so [`JvmHost::start`] is once-only and
++//! [`JvmHost::global`] returns it afterwards.
++
++#[cfg(feature = "installer")]
++pub mod fabric;
++#[cfg(feature = "installer")]
++pub mod installer;
++
++use jni::objects::{JObject, JObjectArray, JString, JValue};
++use jni::{InitArgsBuilder, JNIEnv, JNIVersion, JavaVM};
++use std::fmt;
++use std::path::{Path, PathBuf};
++use std::sync::OnceLock;
++
++/// How to start the VM.
++#[derive(Clone, Debug)]
++pub struct JvmConfig {
++    /// The runtime's home: the folder that holds `lib/server/libjvm.so` (`.dll`/`.dylib`).
++    pub java_home: PathBuf,
++    /// Jars and class folders the mods and the bridge's own Java side live in.
++    pub classpath: Vec<PathBuf>,
++    /// Maximum heap in MiB (`-Xmx`).
++    pub max_heap_mb: u32,
++    /// Scratch folder for the VM (`java.io.tmpdir`); required on Android, where `/tmp` is absent.
++    pub tmp_dir: Option<PathBuf>,
++    /// Extra raw VM options (`-D...`, `-XX:...`), appended last.
++    pub extra_options: Vec<String>,
++}
++
++impl JvmConfig {
++    pub fn new(java_home: impl Into<PathBuf>) -> Self {
++        Self {
++            java_home: java_home.into(),
++            classpath: Vec::new(),
++            max_heap_mb: 1024,
++            tmp_dir: None,
++            extra_options: Vec::new(),
++        }
++    }
++}
++
++#[derive(Debug)]
++pub enum JvmError {
++    /// No `libjvm` under the runtime folder.
++    NoLibjvm(PathBuf),
++    /// A VM is already running in this process (its settings cannot change).
++    AlreadyStarted,
++    /// The VM refused to start or `libjvm` would not load.
++    Start(String),
++    /// A call into Java failed; carries the Java exception's text when there was one.
++    Call(String),
++}
++
++impl fmt::Display for JvmError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Self::NoLibjvm(p) => write!(f, "no libjvm under {}", p.display()),
++            Self::AlreadyStarted => write!(f, "a Java VM is already running in this process"),
++            Self::Start(e) => write!(f, "the Java VM did not start: {e}"),
++            Self::Call(e) => write!(f, "Java call failed: {e}"),
++        }
++    }
++}
++
++impl std::error::Error for JvmError {}
++
++/// Where `libjvm` sits in a runtime folder, if anywhere.
++pub fn find_libjvm(java_home: &Path) -> Option<PathBuf> {
++    let name = if cfg!(windows) {
++        "jvm.dll"
++    } else if cfg!(target_os = "macos") {
++        "libjvm.dylib"
++    } else {
++        "libjvm.so"
++    };
++    let mut dirs = vec![
++        java_home.join("lib/server"),
++        java_home.join("bin/server"),
++        java_home.join("lib/client"),
++        java_home.join("jre/lib/server"),
++    ];
++    for arch in ["aarch64", "amd64", "arm", "i386"] {
++        dirs.push(java_home.join("lib").join(arch).join("server"));
++        dirs.push(java_home.join("jre/lib").join(arch).join("server"));
++    }
++    dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())
++}
++
++/// Finds an installed runtime: `$HORIZON_JAVA_HOME`, then `<app_dir>/runtime/java25` (where the
++/// Android app downloads it), then `$JAVA_HOME`.
++pub fn find_runtime(app_dir: Option<&Path>) -> Option<PathBuf> {
++    let mut candidates: Vec<PathBuf> = Vec::new();
++    if let Some(p) = std::env::var_os("HORIZON_JAVA_HOME") {
++        candidates.push(p.into());
++    }
++    if let Some(dir) = app_dir {
++        candidates.push(dir.join("runtime/java25"));
++    }
++    if let Some(p) = std::env::var_os("JAVA_HOME") {
++        candidates.push(p.into());
++    }
++    candidates.into_iter().find(|p| find_libjvm(p).is_some())
++}
++
++/// Conservative maximum Java heap for the Android game process.
++pub fn android_heap_limit_mb(total_ram_mb: u32) -> u32 {
++    (total_ram_mb / 16).clamp(192, 256)
++}
++
++/// Loads `paths` in dependency order without knowing it: a library whose own dependencies are not
++/// loaded yet fails, so failures are retried after the others until a round makes no progress.
++/// Returns how many loaded. `open` reports whether one library loaded.
++pub fn load_in_order(mut pending: Vec<PathBuf>, open: &mut dyn FnMut(&Path) -> bool) -> usize {
++    let mut loaded = 0;
++    loop {
++        let before = pending.len();
++        pending.retain(|p| {
++            let ok = open(p);
++            if ok {
++                loaded += 1;
++            }
++            !ok
++        });
++        if pending.is_empty() || pending.len() == before {
++            return loaded;
++        }
++    }
++}
++
++/// Android's linker looks a library's dependencies up by name in the *app's* search path, never
++/// in the library's own folder, so `libnio.so` ("needs libnet.so") fails to load from the runtime
++/// folder. Loading the runtime's own libraries first, by path, makes the later lookups find them
++/// already loaded. They stay loaded for the life of the process.
++#[cfg(unix)]
++fn preload_runtime_libs(java_home: &Path, libjvm: &Path) {
++    use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_NOW};
++    // libjava and the others need libjvm (loaded first); among themselves the order is unknown.
++    let mut paths = vec![libjvm.to_path_buf()];
++    for name in [
++        "jsig", "java", "zip", "jimage", "verify", "net", "nio", "extnet", "syslookup", "management",
++        "management_ext", "prefs", "instrument",
++    ] {
++        let p = java_home.join("lib").join(format!("lib{name}.so"));
++        if p.is_file() {
++            paths.push(p);
++        }
++    }
++    let total = paths.len();
++    let loaded = load_in_order(paths, &mut |p| {
++        // SAFETY: loads the runtime's own libraries; their initializers are the JDK's.
++        match unsafe { Library::open(Some(p), RTLD_NOW | RTLD_GLOBAL) } {
++            Ok(lib) => {
++                std::mem::forget(lib);
++                true
++            }
++            Err(e) => {
++                log::debug!("preload of {} deferred: {e}", p.display());
++                false
++            }
++        }
++    });
++    log::info!("preloaded {loaded} of {total} runtime libraries");
++}
++
++#[cfg(not(unix))]
++fn preload_runtime_libs(_java_home: &Path, _libjvm: &Path) {}
++
++/// The one Java VM of this process.
++pub struct JvmHost {
++    vm: JavaVM,
++}
++
++static HOST: OnceLock<JvmHost> = OnceLock::new();
++
++impl JvmHost {
++    /// Starts the VM. Succeeds at most once per process.
++    pub fn start(config: &JvmConfig) -> Result<&'static JvmHost, JvmError> {
++        if HOST.get().is_some() {
++            return Err(JvmError::AlreadyStarted);
++        }
++        let libjvm = find_libjvm(&config.java_home)
++            .ok_or_else(|| JvmError::NoLibjvm(config.java_home.clone()))?;
++
++        preload_runtime_libs(&config.java_home, &libjvm);
++
++        let sep = if cfg!(windows) { ";" } else { ":" };
++        let classpath = config
++            .classpath
++            .iter()
++            .map(|p| p.to_string_lossy().into_owned())
++            .collect::<Vec<_>>()
++            .join(sep);
++
++        let mut args = InitArgsBuilder::new()
++            .version(JNIVersion::V8)
++            .ignore_unrecognized(true)
++            .option(format!("-Xmx{}m", config.max_heap_mb))
++            .option(format!("-Djava.home={}", config.java_home.display()))
++            .option("-Xrs") // leave signals to the game process
++            .option("-Djava.awt.headless=true");
++        if !classpath.is_empty() {
++            args = args.option(format!("-Djava.class.path={classpath}"));
++        }
++        if let Some(tmp) = &config.tmp_dir {
++            args = args.option(format!("-Djava.io.tmpdir={}", tmp.display()));
++        }
++        for o in &config.extra_options {
++            args = args.option(o.as_str());
++        }
++        let args = args.build().map_err(|e| JvmError::Start(e.to_string()))?;
++
++        log::info!("starting the Java VM from {}", libjvm.display());
++        let vm = JavaVM::with_libjvm(args, || Ok(libjvm.clone()))
++            .map_err(|e| JvmError::Start(e.to_string()))?;
++        HOST.set(JvmHost { vm }).map_err(|_| JvmError::AlreadyStarted)?;
++        Ok(HOST.get().expect("just set"))
++    }
++
++    /// The running VM, once started.
++    pub fn global() -> Option<&'static JvmHost> {
++        HOST.get()
++    }
++
++    /// Runs `f` on the calling thread attached to the VM (the thread stays attached).
++    pub fn with_env<R>(
++        &self,
++        f: impl FnOnce(&mut JNIEnv) -> Result<R, jni::errors::Error>,
++    ) -> Result<R, JvmError> {
++        let mut env = self
++            .vm
++            .attach_current_thread_permanently()
++            .map_err(|e| JvmError::Call(e.to_string()))?;
++        match f(&mut env) {
++            Ok(v) => Ok(v),
++            Err(e) => Err(JvmError::Call(take_exception(&mut env).unwrap_or_else(|| e.to_string()))),
++        }
++    }
++
++    /// Calls `static void class.method()`. `class` uses `/` separators.
++    pub fn call_static_void(&self, class: &str, method: &str) -> Result<(), JvmError> {
++        self.with_env(|env| {
++            env.call_static_method(class, method, "()V", &[])?;
++            Ok(())
++        })
++    }
++
++    /// Calls `static String class.method()`.
++    pub fn call_static_string(&self, class: &str, method: &str) -> Result<String, JvmError> {
++        self.with_env(|env| {
++            let v = env.call_static_method(class, method, "()Ljava/lang/String;", &[])?;
++            let obj: JObject = v.l()?;
++            let s: String = env.get_string(&JString::from(obj))?.into();
++            Ok(s)
++        })
++    }
++
++    /// Calls `static String[] class.method(String[])` and returns the result's strings.
++    pub fn call_static_strings(&self, class: &str, method: &str, args: &[&str]) -> Result<Vec<String>, JvmError> {
++        self.with_env(|env| {
++            let string_class = env.find_class("java/lang/String")?;
++            let empty = env.new_string("")?;
++            let array = env.new_object_array(args.len() as i32, string_class, empty)?;
++            for (i, a) in args.iter().enumerate() {
++                let s = env.new_string(*a)?;
++                env.set_object_array_element(&array, i as i32, s)?;
++            }
++            let v = env.call_static_method(
++                class,
++                method,
++                "([Ljava/lang/String;)[Ljava/lang/String;",
++                &[JValue::Object(&array)],
++            )?;
++            let obj: JObject = v.l()?;
++            let out = JObjectArray::from(obj);
++            let n = env.get_array_length(&out)?;
++            let mut lines = Vec::with_capacity(n as usize);
++            for i in 0..n {
++                let item = env.get_object_array_element(&out, i)?;
++                let text: String = env.get_string(&JString::from(item))?.into();
++                lines.push(text);
++            }
++            Ok(lines)
++        })
++    }
++
++    /// `System.getProperty(key)`, or `None` when unset.
++    pub fn system_property(&self, key: &str) -> Result<Option<String>, JvmError> {
++        self.with_env(|env| {
++            let k = env.new_string(key)?;
++            let v = env.call_static_method(
++                "java/lang/System",
++                "getProperty",
++                "(Ljava/lang/String;)Ljava/lang/String;",
++                &[JValue::Object(&k)],
++            )?;
++            let obj: JObject = v.l()?;
++            if obj.is_null() {
++                return Ok(None);
++            }
++            let s: String = env.get_string(&JString::from(obj))?.into();
++            Ok(Some(s))
++        })
++    }
++
++    /// Calls `public static void class.main(String[])`.
++    pub fn run_main(&self, class: &str, args: &[&str]) -> Result<(), JvmError> {
++        self.with_env(|env| {
++            let string_class = env.find_class("java/lang/String")?;
++            let empty = env.new_string("")?;
++            let array = env.new_object_array(args.len() as i32, string_class, empty)?;
++            for (i, a) in args.iter().enumerate() {
++                let s = env.new_string(*a)?;
++                env.set_object_array_element(&array, i as i32, s)?;
++            }
++            env.call_static_method(class, "main", "([Ljava/lang/String;)V", &[JValue::Object(&array)])?;
++            Ok(())
++        })
++    }
++}
++
++/// The pending Java exception as text (and clears it), if one is pending.
++fn take_exception(env: &mut JNIEnv) -> Option<String> {
++    if !env.exception_check().unwrap_or(false) {
++        return None;
++    }
++    let ex = env.exception_occurred().ok()?;
++    env.exception_clear().ok()?;
++    let obj = env
++        .call_method(&ex, "toString", "()Ljava/lang/String;", &[])
++        .and_then(|v| v.l())
++        .ok()?;
++    let jstr = JString::from(obj);
++    let text: Option<String> = env.get_string(&jstr).ok().map(String::from);
++    text
++}
+diff --git a/crates/horizon-jvm-host/tests/fabric_libs.rs b/crates/horizon-jvm-host/tests/fabric_libs.rs
+new file mode 100644
+index 0000000..1b8197d
+--- /dev/null
++++ b/crates/horizon-jvm-host/tests/fabric_libs.rs
+@@ -0,0 +1,81 @@
++#![cfg(feature = "installer")]
++use horizon_jvm_host::{fabric, installer, load_in_order};
++use std::path::PathBuf;
++
++fn is_hex64(s: &str) -> bool {
++    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
++}
++
++#[test]
++fn pinned_tables_are_well_formed() {
++    let libs = fabric::loader_libs();
++    assert_eq!(libs.len(), 9);
++    assert!(libs[0].file.starts_with("fabric-loader-"));
++    assert!(libs.iter().any(|lib| lib.file == "guava-33.4.8-android.jar"));
++    assert!(libs.iter().any(|lib| lib.file == "failureaccess-1.0.3.jar"));
++    let api = fabric::api();
++    assert_eq!(api.len(), 1);
++    for p in libs.iter().chain(api.iter()) {
++        assert!(
++            p.url.starts_with("https://maven.fabricmc.net/")
++                || p.url.starts_with("https://repo.maven.apache.org/maven2/"),
++            "{}",
++            p.url
++        );
++        assert!(p.url.ends_with(&p.file), "{}", p.file);
++        assert!(is_hex64(&p.sha256), "{}", p.file);
++    }
++}
++
++#[test]
++fn android_heap_is_bounded_for_low_memory_devices() {
++    use horizon_jvm_host::android_heap_limit_mb;
++    assert_eq!(android_heap_limit_mb(1024), 192);
++    assert_eq!(android_heap_limit_mb(3611), 225);
++    assert_eq!(android_heap_limit_mb(8192), 256);
++}
++
++#[test]
++fn a_file_is_kept_only_with_the_right_hash() {
++    use sha2::{Digest, Sha256};
++    let dir = std::env::temp_dir().join(format!("hjh-fab-{}", std::process::id()));
++    let data = b"jar bytes".to_vec();
++    let good: String = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
++    let dest = dir.join("a.jar");
++    let err = installer::install_file_from_reader(&mut &data[..], &"0".repeat(64), &dest, &mut |_| {}).unwrap_err();
++    assert!(matches!(err, installer::InstallError::HashMismatch { .. }));
++    assert!(!dest.exists() && !dir.join("a.part").exists());
++    installer::install_file_from_reader(&mut &data[..], &good, &dest, &mut |_| {}).unwrap();
++    assert_eq!(installer::file_sha256(&dest).unwrap(), good);
++    // ensure() trusts a file that already has the pinned hash and needs no network.
++    let item = fabric::Pinned { file: "a.jar".into(), url: "https://invalid.example/a.jar".into(), sha256: good };
++    assert_eq!(fabric::ensure(&dir, &[item], &mut |_| {}).unwrap(), vec![dest]);
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++#[test]
++fn libraries_load_in_dependency_order() {
++    // libnio needs libnet; libnet needs libjava; libjava needs libjvm. Listed in the worst order.
++    let order = ["nio", "net", "java", "jvm"];
++    let mut loaded: Vec<&str> = Vec::new();
++    let deps = |n: &str| match n {
++        "nio" => Some("net"),
++        "net" => Some("java"),
++        "java" => Some("jvm"),
++        _ => None,
++    };
++    let paths: Vec<PathBuf> = order.iter().map(PathBuf::from).collect();
++    let n = load_in_order(paths, &mut |p| {
++        let name = p.to_str().unwrap();
++        if deps(name).is_none_or(|d| loaded.contains(&d)) {
++            loaded.push(Box::leak(name.to_owned().into_boxed_str()));
++            true
++        } else {
++            false
++        }
++    });
++    assert_eq!(n, 4);
++    assert_eq!(loaded, ["jvm", "java", "net", "nio"]);
++    // A library that can never load does not loop forever.
++    assert_eq!(load_in_order(vec![PathBuf::from("x")], &mut |_| false), 0);
++}
+diff --git a/crates/horizon-jvm-host/tests/host.rs b/crates/horizon-jvm-host/tests/host.rs
+new file mode 100644
+index 0000000..b7a3a2b
+--- /dev/null
++++ b/crates/horizon-jvm-host/tests/host.rs
+@@ -0,0 +1,54 @@
++//! Starts a real VM and calls into Java. Skipped when no JDK with `javac` is installed.
++use horizon_jvm_host::{find_runtime, JvmConfig, JvmHost};
++use std::process::Command;
++
++#[test]
++fn starts_a_vm_and_calls_java() {
++    let Some(home) = find_runtime(None).or_else(|| {
++        let p = std::path::PathBuf::from("/usr/lib/jvm/default-java");
++        p.exists().then_some(p)
++    }) else {
++        eprintln!("skipped: no Java runtime");
++        return;
++    };
++    let dir = std::env::temp_dir().join(format!("hjh-test-{}", std::process::id()));
++    std::fs::create_dir_all(&dir).unwrap();
++    std::fs::write(
++        dir.join("Hello.java"),
++        r#"public class Hello {
++            public static String answer() { return "horizon-bridge " + System.getProperty("java.specification.version"); }
++            public static void ping() { System.setProperty("hjh.pinged", "yes"); }
++            public static String[] echo(String[] a) { String[] r = new String[a.length + 1]; r[0] = "n=" + a.length; System.arraycopy(a, 0, r, 1, a.length); return r; }
++            public static String nio() throws Exception { try (java.nio.channels.FileChannel c = java.nio.channels.FileChannel.open(java.nio.file.Path.of(System.getProperty("java.home"), "release"))) { return "nio " + (c.size() > 0); } }
++            public static void boom() { throw new IllegalStateException("kaboom"); }
++            public static void main(String[] a) { System.setProperty("hjh.args", String.join(",", a)); }
++        }"#,
++    )
++    .unwrap();
++    let javac = home.join("bin/javac");
++    let ok = Command::new(javac).arg("-d").arg(&dir).arg(dir.join("Hello.java")).status();
++    if !ok.map(|s| s.success()).unwrap_or(false) {
++        eprintln!("skipped: no javac");
++        return;
++    }
++
++    let mut cfg = JvmConfig::new(&home);
++    cfg.classpath.push(dir.clone());
++    cfg.max_heap_mb = 256;
++    let host = JvmHost::start(&cfg).expect("vm starts");
++    assert!(JvmHost::start(&cfg).is_err(), "second start must be refused");
++
++    let a = host.call_static_string("Hello", "answer").unwrap();
++    assert!(a.starts_with("horizon-bridge "), "{a}");
++    host.call_static_void("Hello", "ping").unwrap();
++    assert_eq!(host.call_static_strings("Hello", "echo", &["x", "y"]).unwrap(), ["n=2", "x", "y"]);
++    assert_eq!(host.call_static_string("Hello", "nio").unwrap(), "nio true");
++    host.run_main("Hello", &["a", "b"]).unwrap();
++    assert_eq!(host.system_property("hjh.pinged").unwrap().as_deref(), Some("yes"));
++    assert_eq!(host.system_property("hjh.args").unwrap().as_deref(), Some("a,b"));
++    assert_eq!(host.system_property("hjh.absent").unwrap(), None);
++    let err = host.call_static_void("Hello", "boom").unwrap_err().to_string();
++    assert!(err.contains("kaboom"), "exception text lost: {err}");
++    // The thread must still be usable after an exception.
++    assert!(host.call_static_string("Hello", "answer").is_ok());
++}
+diff --git a/crates/horizon-jvm-host/tests/installer.rs b/crates/horizon-jvm-host/tests/installer.rs
+new file mode 100644
+index 0000000..d75cbc4
+--- /dev/null
++++ b/crates/horizon-jvm-host/tests/installer.rs
+@@ -0,0 +1,48 @@
++#![cfg(feature = "installer")]
++use horizon_jvm_host::{find_libjvm, installer};
++use std::fs::File;
++
++/// Set to a local copy of the pinned archive to run this test; it is skipped otherwise.
++fn archive() -> Option<String> {
++    std::env::var("HORIZON_TEST_JRE_ARCHIVE").ok().filter(|p| std::path::Path::new(p).exists())
++}
++
++#[test]
++fn installs_the_pinned_runtime_and_refuses_a_wrong_hash() {
++    let Some(archive_path) = archive() else {
++        eprintln!("skipped: HORIZON_TEST_JRE_ARCHIVE not set");
++        return;
++    };
++    let base = std::env::temp_dir().join(format!("hjh-inst-{}", std::process::id()));
++    let dest = base.join("runtime/java25");
++
++    // Wrong hash: refused, nothing installed, work folder cleaned.
++    let mut f = File::open(&archive_path).unwrap();
++    let err = installer::install_from_reader(&mut f, &"0".repeat(64), &dest, &mut |_| {}).unwrap_err();
++    assert!(matches!(err, installer::InstallError::HashMismatch { .. }), "{err}");
++    assert!(!dest.exists());
++    assert!(!base.join("runtime/.runtime-work").exists());
++
++    // Garbage with its own correct hash: unpack fails cleanly.
++    let junk = b"not an xz file".to_vec();
++    let junk_hash = {
++        use sha2::{Digest, Sha256};
++        Sha256::digest(&junk).iter().map(|b| format!("{b:02x}")).collect::<String>()
++    };
++    let err = installer::install_from_reader(&mut &junk[..], &junk_hash, &dest, &mut |_| {}).unwrap_err();
++    assert!(matches!(err, installer::InstallError::Unpack(_)), "{err}");
++    assert!(!dest.exists());
++
++    // The real archive, pinned hash.
++    let mut f = File::open(&archive_path).unwrap();
++    let mut seen = 0;
++    installer::install_from_reader(&mut f, installer::OPENJDK25_ANDROID_ARM64.sha256, &dest, &mut |n| seen = n).unwrap();
++    assert!(seen > 30_000_000);
++    let libjvm = find_libjvm(&dest).expect("libjvm after install");
++    assert!(libjvm.ends_with("lib/server/libjvm.so"));
++    assert!(dest.join("lib/modules").is_file());
++    // ensure_runtime is a no-op once installed (no network touched).
++    let home = installer::ensure_runtime(&base, &installer::OPENJDK25_ANDROID_ARM64, &mut |_| {}).unwrap();
++    assert_eq!(home, dest);
++    let _ = std::fs::remove_dir_all(&base);
++}
+diff --git a/docs/java-bridge-android.md b/docs/java-bridge-android.md
+new file mode 100644
+index 0000000..a9958a5
+--- /dev/null
++++ b/docs/java-bridge-android.md
+@@ -0,0 +1,58 @@
++# Java bridge on Android (experimental)
++
++Opt-in build feature `java-mods`. It runs Fabric mods on a real Java VM (OpenJDK 25) inside the
++game process. Fabric downloads the verified Minecraft client jar and Java libraries, then uses
++the version-matched intermediary mappings to remap the client jar for Fabric's classloader.
++This does **not** launch Minecraft on the JVM or connect Java mod APIs to Horizon's native world,
++registries, or renderer; mods that require those integrations are not expected to work yet.
++
++## Importing mods
++
++There is no second import screen. The bridge reads `<files>/horizon-mods/*.jar`, the folder
++Horizon's own mod import fills ("+ Pick .jar") and the Files app shows as "Mods". Jars there that
++are not Fabric mods are ignored by Fabric Loader. **While that folder holds no `.jar` the bridge
++stays completely off: no VM, no downloads, no memory.**
++
++## What is in
++
++- `crates/horizon-jvm-host`: starts the VM by `dlopen`-ing `libjvm`, preloads the runtime's own
++  libraries (Android's linker does not look in a library's folder, so `libnio` could not find
++  `libnet`), calls static Java methods, reports Java exceptions as text. One VM per process.
++- The bridge downloads the verified Minecraft client jar and Java libraries from the pinned
++  Mojang version manifest into app-private storage. It checks the client and library files against
++  the manifest's SHA-1 hashes and checks the manifest against the engine's pinned client/server
++  hashes. Fabric intermediary mappings are version-matched and checksum-verified; Fabric Loader
++  (+ASM, Mixin) and Fabric API are pinned by SHA-256 in `fabric-libs.tsv` and `fabric-api.tsv`.
++- `java/`: `MiniBoot` and `MiniGameProvider` (adapted from that project, MIT) and a hello mod.
++  `tools/android_build.py --java-mods` compiles them into `assets/java/*.jar` and also packs the
++  NDK's `libc++_shared.so`.
++- `horizon-android` feature `java-mods`, started from `android_main.rs` on its own thread.
++
++## What happens at run time
++
++1. `horizon-mods` has a jar: downloads the runtime, verified Minecraft client jar/libraries,
++   intermediary mappings and Fabric dependencies once.
++2. Starts the VM (heap 1/16 of RAM, capped at 192 to 256 MB, serial GC) and Fabric Loader, with the hello
++   mod and Fabric API added unless `horizon-mods` has its own `fabric-api` jar.
++3. Logs `Java bridge: Fabric: <id> <version>` for every mod, then `proof horizon_hello ran=yes`.
++4. If a start never finishes (crash or freeze), the next start skips the bridge once.
++5. arm64 only. Any failure only logs; the game starts as usual.
++
++## Entrypoints and failures
++
++- Each mod's `main` entrypoint runs on its own. One mod that throws (for example for a missing
++  Minecraft class) is logged as `entrypoint main failed <id>: ...` and the next mod still runs;
++  the log ends with a `summary` line (counts, heap, time).
++- `client` entrypoints are off by default: they expect a running Minecraft client. Create an
++  empty file named `client-entrypoints.on` in `horizon-mods` to run them and see which fail.
++
++## Unobfuscated Minecraft (no intermediary mappings)
++
++If Fabric's Maven has no `intermediary` jar for the pinned version (HTTP 404), the bridge logs
++`Fabric publishes no intermediary mappings for this version` and uses the verified client jar as
++is, with nothing to remap (the unobfuscated versions keep their final names).
++
++## Mods in sub-folders
++
++Jars in sub-folders of `horizon-mods` (up to two levels down) count as mods too: the bridge adds
++them to Fabric by path, since Fabric only scans the top level of the folder itself.
+diff --git a/tests/test_android_release_audit.py b/tests/test_android_release_audit.py
+index 567f6db..ee76f93 100644
+--- a/tests/test_android_release_audit.py
++++ b/tests/test_android_release_audit.py
+@@ -71,6 +71,29 @@ class ReleaseAuditTests(unittest.TestCase):
+     def test_androidx_build_profiles_are_allowed(self):
+         self.assertEqual(self.inspect(extra={'assets/dexopt/baseline.prof': b'compiled profile'})['findings'], [])
+ 
++    def test_java_bridge_assets_require_the_feature_and_remain_content_scanned(self):
++        files = {
++            'AndroidManifest.xml': b'test manifest',
++            'assets/engine-data.zip': archive({'blocks.json': b'{}'}),
++            'assets/bedrock-controls.zip': archive({'LICENSE.md': b'license'}),
++            'assets/java/horizon-bridge.jar': b'bridge bytecode',
++            'assets/java/horizon-hello.jar': b'hello bytecode',
++        }
++        with tempfile.TemporaryDirectory() as folder:
++            path = Path(folder) / 'test.apk'
++            path.write_bytes(archive(files))
++            self.assertEqual(
++                {finding['kind'] for finding in audit.inspect_payload(path)['findings']},
++                {'unexpected_asset'},
++            )
++            self.assertEqual(audit.inspect_payload(path, java_mods=True)['findings'], [])
++            files['assets/java/horizon-hello.jar'] = b'ghp_' + b'X' * 36
++            path.write_bytes(archive(files))
++            self.assertEqual(
++                {finding['kind'] for finding in audit.inspect_payload(path, java_mods=True)['findings']},
++                {'github_token'},
++            )
++
+     def test_nested_player_data_and_unexpected_asset_are_rejected(self):
+         report = self.inspect({'profiles/account.json': b'{}'}, {'assets/settings.json': b'{}'})
+         self.assertEqual({f['kind'] for f in report['findings']}, {'private_file', 'unexpected_asset'})
+diff --git a/tools/android_build.py b/tools/android_build.py
+index ed2d68c..eb40bc6 100644
+--- a/tools/android_build.py
++++ b/tools/android_build.py
+@@ -93,6 +93,46 @@ def engine_data(public=False):
+     return output
+ 
+ 
++def build_java_bridge(out, java_home):
++    """Compiles crates/horizon-jvm-host/java into assets/java/horizon-{bridge,hello}.jar.
++
++    Fabric Loader and its libraries come from the pinned list in fabric-libs.tsv (SHA-256 checked)."""
++    import urllib.request
++    host = ROOT / 'crates/horizon-jvm-host'
++    cache = ROOT / '.local/bridge/lib'
++    cache.mkdir(parents=True, exist_ok=True)
++    jars = []
++    for line in (host / 'fabric-libs.tsv').read_text().splitlines():
++        if not line.strip() or line.startswith('#'):
++            continue
++        name, url, sha = line.split('\t')
++        path = cache / name
++        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != sha:
++            with urllib.request.urlopen(url, timeout=120) as response:
++                data = response.read()
++            if hashlib.sha256(data).hexdigest() != sha:
++                raise RuntimeError(f'{name}: SHA-256 does not match the pinned value')
++            path.write_bytes(data)
++        jars.append(path)
++    out.mkdir(parents=True, exist_ok=True)
++    javac = java_home / 'bin' / ('javac.exe' if os.name == 'nt' else 'javac')
++    build = ROOT / '.local/bridge/build'
++    shutil.rmtree(build, ignore_errors=True)
++    for part in ('bridge', 'hello'):
++        source_dir = host / 'java' / part
++        classes = build / part
++        classes.mkdir(parents=True)
++        sources = sorted(source_dir.rglob('*.java'))
++        subprocess.run([str(javac), '--release', '17', '-Xlint:-options', '-cp', os.pathsep.join(str(j) for j in jars),
++                        '-d', str(classes), *map(str, sources)], check=True)
++        with zipfile.ZipFile(out / f'horizon-{part}.jar', 'w', zipfile.ZIP_DEFLATED) as jar:
++            for path in sorted(classes.rglob('*.class')):
++                jar.write(path, path.relative_to(classes).as_posix())
++            for path in sorted(source_dir.rglob('*')):
++                if path.is_file() and path.suffix != '.java':
++                    jar.write(path, path.relative_to(source_dir).as_posix())
++
++
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument('--abi', choices=TARGETS, default='arm64-v8a')
+@@ -104,6 +144,7 @@ def main():
+     parser.add_argument('--rust-only', action='store_true', help='Build the Rust host without touching shared APK staging')
+     parser.add_argument('--release-candidate', action='store_true', help='Build a non-debuggable candidate and audit privacy; this does not authorize redistribution of bundled game resources')
+     parser.add_argument('--public', action='store_true', help='Distribution APK: generated tables only; original resources download from Mojang')
++    parser.add_argument('--java-mods', action='store_true', help='Build the optional Java bridge (feature java-mods; 64-bit ABIs only)')
+     parser.add_argument('--dev-build', help='Public, non-debuggable dev channel label (separate .dev package)')
+     parser.add_argument('--dev-version-code', type=int, help='Monotonically increasing dev channel version code')
+     parser.add_argument('--profile', choices=['release', 'fast', 'dev'], help='Public/candidate builds default to release (ThinLTO); local builds default to optimized fast')
+@@ -143,6 +184,10 @@ def main():
+     legacy = args.abi in ('armeabi-v7a', 'x86')
+     min_sdk = 27 if legacy else 28
+     features = ['--no-default-features', '--features', 'audio'] if legacy else []
++    if args.java_mods:
++        if legacy:
++            parser.error('--java-mods needs a 64-bit ABI (arm64-v8a or x86_64): OpenJDK 25 has no 32-bit Android build')
++        features = ['--features', 'java-mods']
+     manifests = [(['-p', 'horizon-android'], features)]
+     environment = dict(os.environ)
+     environment['PATH'] = os.pathsep.join([str(ndk / 'bin'), str(args.java_home / 'bin'), environment['PATH']])
+@@ -190,6 +235,14 @@ def main():
+     staging = ROOT / '.local/android/gradle-jni' / args.abi
+     staging.mkdir(parents=True, exist_ok=True)
+     (staging / 'libhorizon_android_native.so').unlink(missing_ok=True)
++    # OpenJDK for Android links against the NDK's shared libc++; the app must carry it (the runtime does not).
++    libcxx = staging / 'libc++_shared.so'
++    libcxx.unlink(missing_ok=True)
++    if args.java_mods:
++        source = ndk / 'sysroot/usr/lib' / target / 'libc++_shared.so'
++        if not source.is_file():
++            raise FileNotFoundError(source)
++        shutil.copyfile(source, libcxx)
+     for name in ('libhorizon_android.so',):
+         library = target_dir / target / ('debug' if args.profile == 'dev' else args.profile) / name
+         if not library.is_file():
+@@ -205,6 +258,9 @@ def main():
+     shutil.copyfile(ROOT / 'LICENSE', assets / 'LICENSE.txt')
+     shutil.copyfile(ROOT / 'THIRD_PARTY_NOTICES.md', assets / 'THIRD_PARTY_NOTICES.md')
+     shutil.copyfile(engine_data(args.public), assets / 'engine-data.zip')
++    shutil.rmtree(assets / 'java', ignore_errors=True)
++    if args.java_mods:
++        build_java_bridge(assets / 'java', args.java_home)
+     controls = ROOT / '.local/android/bedrock-controls.zip'
+     if not args.public and not controls.is_file():
+         import sys
+@@ -234,7 +290,7 @@ def main():
+     run([*signer, 'verify', '--verbose', apk])
+     if args.release_candidate:
+         import sys
+-        run([sys.executable, ROOT / 'tools/check_android_release.py', apk, '--aapt2', tools / ('aapt2' + suffix), *(['--public'] if args.public else []), *(['--app-id', 'dev.horizon.android.dev'] if args.dev_build else [])], cwd=ROOT)
++        run([sys.executable, ROOT / 'tools/check_android_release.py', apk, '--aapt2', tools / ('aapt2' + suffix), *(['--public'] if args.public else []), *(['--java-mods'] if args.java_mods else []), *(['--app-id', 'dev.horizon.android.dev'] if args.dev_build else [])], cwd=ROOT)
+     print(f'APK: {apk}', flush=True)
+ 
+ 
+diff --git a/tools/check_android_release.py b/tools/check_android_release.py
+index 4c4b508..381138b 100644
+--- a/tools/check_android_release.py
++++ b/tools/check_android_release.py
+@@ -22,6 +22,7 @@ FONT_ASSETS = {
+     'assets/fonts/Monocraft-SemiBold.ttf',
+     'assets/fonts/Monocraft-Bold.ttf',
+ }
++JAVA_ASSETS = {'assets/java/horizon-bridge.jar', 'assets/java/horizon-hello.jar'}
+ PRIVATE_PARTS = {'accounts', 'accounts.json', 'session.json', 'session-file.json',
+                  'control.json', 'servers.dat', 'level.dat', 'options.txt',
+                  'android-launch.json', 'android-launcher.json', 'saves', 'profiles',
+@@ -37,7 +38,7 @@ PATTERNS = {
+ }
+ 
+ 
+-def inspect_payload(path, public=False):
++def inspect_payload(path, public=False, java_mods=False):
+     findings = []
+     totals = {'entries': 0, 'uncompressed_bytes': 0}
+ 
+@@ -63,7 +64,10 @@ def inspect_payload(path, public=False):
+                 raise ValueError('APK exceeds audit decompression limits')
+             if any(part.lower() in PRIVATE_PARTS for part in parts) or PurePosixPath(name).suffix.lower() in PRIVATE_SUFFIXES:
+                 findings.append({'path': full, 'kind': 'private_file'})
+-            if depth == 0 and name.startswith('assets/') and name not in ASSETS | BUILD_ASSETS | LICENSE_ASSETS | FONT_ASSETS:
++            allowed_assets = ASSETS | BUILD_ASSETS | LICENSE_ASSETS | FONT_ASSETS
++            if java_mods:
++                allowed_assets |= JAVA_ASSETS
++            if depth == 0 and name.startswith('assets/') and name not in allowed_assets:
+                 findings.append({'path': full, 'kind': 'unexpected_asset'})
+             data = archive.read(entry)
+             for kind, pattern in PATTERNS.items():
+@@ -88,8 +92,8 @@ def inspect_payload(path, public=False):
+     return {**totals, 'findings': findings}
+ 
+ 
+-def audit(path, aapt2, public=False, app_id='com.goydevv.horizon'):
+-    report = inspect_payload(path, public)
++def audit(path, aapt2, public=False, app_id='com.goydevv.horizon', java_mods=False):
++    report = inspect_payload(path, public, java_mods)
+     badging = subprocess.check_output([str(aapt2), 'dump', 'badging', str(path)], text=True)
+     if f"package: name='{app_id}'" not in badging:
+         raise ValueError('Unexpected Android package identity')
+@@ -112,9 +116,10 @@ def main():
+     parser.add_argument('--aapt2', required=True, type=Path)
+     parser.add_argument('--report', type=Path)
+     parser.add_argument('--public', action='store_true')
++    parser.add_argument('--java-mods', action='store_true')
+     parser.add_argument('--app-id', choices=['com.goydevv.horizon', 'com.goydevv.horizon.dev', 'dev.horizon.android', 'dev.horizon.android.dev'], default='com.goydevv.horizon')
+     args = parser.parse_args()
+-    report = audit(args.apk, args.aapt2, args.public, args.app_id)
++    report = audit(args.apk, args.aapt2, args.public, args.app_id, args.java_mods)
+     if args.report:
+         args.report.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+     print(json.dumps(report, indent=2))
