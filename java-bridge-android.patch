@@ -26,6 +26,221 @@ index fb822a6..5112525 100644
              --sdk "$ANDROID_HOME" --java-home "${JAVA_HOME_17_X64:-$JAVA_HOME}" --gradle "$(command -v gradle)" \
              --ndk-version 28.2.13676358 --build-tools-version 35.0.0 \
              --dev-build "${GITHUB_RUN_NUMBER}.${GITHUB_SHA:0:12}" \
+diff --git a/Cargo.lock b/Cargo.lock
+index 3519b3b..613c297 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -209,7 +209,7 @@ version = "0.38.0+1.3.281"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "0bb44936d800fea8f016d7f2311c6a4f97aebd5dc86f09906139ec848cf3a46f"
+ dependencies = [
+- "libloading",
++ "libloading 0.8.9",
+ ]
+ 
+ [[package]]
+@@ -875,6 +875,21 @@ version = "0.135.8"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "da04416d8e400ad7ae6d9722db72bfbddfbf36d0ff528ec422c4cc336621a172"
+ 
++[[package]]
++name = "crc"
++version = "3.4.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5eb8a2a1cd12ab0d987a5d5e825195d372001a4094a0376319d5a0ad71c1ba0d"
++dependencies = [
++ "crc-catalog",
++]
++
++[[package]]
++name = "crc-catalog"
++version = "2.5.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
++
+ [[package]]
+ name = "crc32fast"
+ version = "1.5.2"
+@@ -1054,7 +1069,7 @@ version = "0.5.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
+ dependencies = [
+- "libloading",
++ "libloading 0.8.9",
+ ]
+ 
+ [[package]]
+@@ -1170,6 +1185,16 @@ version = "0.2.9"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
+ 
++[[package]]
++name = "filetime"
++version = "0.2.30"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
++dependencies = [
++ "cfg-if",
++ "libc",
++]
++
+ [[package]]
+ name = "find-msvc-tools"
+ version = "0.1.14"
+@@ -1464,6 +1489,12 @@ version = "0.30.10"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "19fc433e8437a212d1b6f1e68c7824af3aed907da60afa994e7f542d18d12aa9"
+ 
++[[package]]
++name = "glob"
++version = "0.3.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
++
+ [[package]]
+ name = "glow"
+ version = "0.17.0"
+@@ -1613,6 +1644,7 @@ dependencies = [
+  "horizon-friends",
+  "horizon-hdr",
+  "horizon-items",
++ "horizon-jvm-host",
+  "horizon-mods",
+  "horizon-narrator",
+  "horizon-port-pack",
+@@ -1878,6 +1910,19 @@ dependencies = [
+  "serde_json",
+ ]
+ 
++[[package]]
++name = "horizon-jvm-host"
++version = "0.1.0"
++dependencies = [
++ "jni 0.21.1",
++ "libloading 0.8.9",
++ "log",
++ "lzma-rs",
++ "sha2",
++ "tar",
++ "ureq",
++]
++
+ [[package]]
+ name = "horizon-mod-sdk"
+ version = "0.1.0"
+@@ -1921,7 +1966,7 @@ dependencies = [
+ name = "horizon-narrator"
+ version = "0.1.0"
+ dependencies = [
+- "libloading",
++ "libloading 0.8.9",
+  "log",
+  "objc2 0.6.5",
+  "objc2-app-kit 0.3.2",
+@@ -2360,6 +2405,15 @@ version = "1.0.18"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
+ 
++[[package]]
++name = "java-locator"
++version = "0.1.10"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1877fd0f6d8ba62e01ef5d8df00c9c61c4d568f771d0d607b9d4797b5073b281"
++dependencies = [
++ "glob",
++]
++
+ [[package]]
+ name = "jni"
+ version = "0.21.1"
+@@ -2369,7 +2423,9 @@ dependencies = [
+  "cesu8",
+  "cfg-if",
+  "combine",
++ "java-locator",
+  "jni-sys 0.3.1",
++ "libloading 0.7.4",
+  "log",
+  "thiserror 1.0.69",
+  "walkdir",
+@@ -2469,7 +2525,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "6aae1df220ece3c0ada96b8153459b67eebe9ae9212258bb0134ae60416fdf76"
+ dependencies = [
+  "libc",
+- "libloading",
++ "libloading 0.8.9",
+  "pkg-config",
+ ]
+ 
+@@ -2497,6 +2553,16 @@ version = "0.2.190"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ce5d3ddc6d3fa000eb1536d85e147bfe31aacaba692ed6a876f95cb7c855be78"
+ 
++[[package]]
++name = "libloading"
++version = "0.7.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b67380fd3b2fbe7527a606e18729d21c6f3951633d0500574c4dc22d2d638b9f"
++dependencies = [
++ "cfg-if",
++ "winapi",
++]
++
+ [[package]]
+ name = "libloading"
+ version = "0.8.9"
+@@ -2590,6 +2656,16 @@ version = "0.14.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ecbdfe44b1bd960b68170b417450a628c43f7cf56bb3c5317e61cb230ee7f226"
+ 
++[[package]]
++name = "lzma-rs"
++version = "0.3.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "297e814c836ae64db86b36cf2a557ba54368d03f6afcd7d947c266692f71115e"
++dependencies = [
++ "byteorder",
++ "crc",
++]
++
+ [[package]]
+ name = "mach2"
+ version = "0.4.3"
+@@ -4349,6 +4425,16 @@ dependencies = [
+  "syn 3.0.6",
+ ]
+ 
++[[package]]
++name = "tar"
++version = "0.4.47"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
++dependencies = [
++ "filetime",
++ "libc",
++]
++
+ [[package]]
+ name = "target-lexicon"
+ version = "0.13.5"
+@@ -5327,7 +5413,7 @@ dependencies = [
+  "js-sys",
+  "khronos-egl",
+  "libc",
+- "libloading",
++ "libloading 0.8.9",
+  "log",
+  "naga",
+  "naga-types",
+@@ -6014,7 +6100,7 @@ dependencies = [
+  "as-raw-xcb-connection",
+  "gethostname",
+  "libc",
+- "libloading",
++ "libloading 0.8.9",
+  "once_cell",
+  "rustix 1.1.5",
+  "x11rb-protocol",
 diff --git a/Cargo.toml b/Cargo.toml
 index 88e780b..47e0533 100644
 --- a/Cargo.toml
@@ -63,7 +278,7 @@ index e6b738c..ff679ce 100644
  
  [lints]
 diff --git a/crates/horizon-client/src/android_main.rs b/crates/horizon-client/src/android_main.rs
-index 0aacf3f..330bca0 100644
+index 0aacf3f..b23b563 100644
 --- a/crates/horizon-client/src/android_main.rs
 +++ b/crates/horizon-client/src/android_main.rs
 @@ -219,6 +219,24 @@ fn android_main(app: AndroidApp) {
@@ -91,7 +306,7 @@ index 0aacf3f..330bca0 100644
      if let Ok(vm) = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) } {
          secure_store::initialize(vm);
      }
-@@ -289,3 +307,213 @@ fn android_main(app: AndroidApp) {
+@@ -289,3 +307,235 @@ fn android_main(app: AndroidApp) {
      drop(launcher);
      drop(_exit_guard);
  }
@@ -106,6 +321,27 @@ index 0aacf3f..330bca0 100644
 +mod java_bridge {
 +    use horizon_jvm_host::{JvmConfig, JvmHost, fabric, find_runtime};
 +    use std::path::{Path, PathBuf};
++    use std::sync::atomic::{AtomicBool, Ordering};
++
++    static ACTIVE: AtomicBool = AtomicBool::new(false);
++
++    pub fn active() -> bool {
++        ACTIVE.load(Ordering::Relaxed)
++    }
++
++    pub fn call(args: &[&str]) -> Vec<String> {
++        let Some(host) = JvmHost::global() else {
++            return Vec::new();
++        };
++        match host.call_static_strings("dev/horizon/api/HorizonRuntime", "call", args) {
++            Ok(lines) => lines,
++            Err(error) => {
++                ACTIVE.store(false, Ordering::Relaxed);
++                log::error!("Java bridge: calling the Java mods failed, they stop here: {error}");
++                Vec::new()
++            }
++        }
++    }
 +
 +    /// Jars built into the APK (assets/java/): the Fabric boot code and a hello mod.
 +    pub struct Assets {
@@ -284,6 +520,7 @@ index 0aacf3f..330bca0 100644
 +        for line in &lines {
 +            log::info!("Java bridge: Fabric: {line}");
 +        }
++        ACTIVE.store(true, Ordering::Relaxed);
 +        Ok(())
 +    }
 +
@@ -305,6 +542,146 @@ index 0aacf3f..330bca0 100644
 +        Err("no Java 25 runtime is published for this CPU (arm64 only)".into())
 +    }
 +}
+diff --git a/crates/horizon-client/src/game/mods.rs b/crates/horizon-client/src/game/mods.rs
+index 306e3e7..2cd7fe0 100644
+--- a/crates/horizon-client/src/game/mods.rs
++++ b/crates/horizon-client/src/game/mods.rs
+@@ -1150,6 +1150,8 @@ impl Game<'_> {
+         for (mod_id, lines) in std::mem::take(&mut self.mods.quiet) {
+             self.run_quiet_batch(&mod_id, &lines);
+         }
++        #[cfg(feature = "java-mods")]
++        self.java_tick();
+         if !self.mods.mods.is_running() {
+             return;
+         }
+@@ -1198,6 +1200,10 @@ impl Game<'_> {
+     }
+     /// `/command` typed in chat: true when a mod owns it.
+     pub(super) fn mod_command(&mut self, command: &str) -> bool {
++        #[cfg(feature = "java-mods")]
++        if self.java_command(command) {
++            return true;
++        }
+         if !self.mods.mods.is_running() {
+             return false;
+         }
+@@ -1212,9 +1218,115 @@ impl Game<'_> {
+     }
+     /// A chat line the player received.
+     pub(super) fn mods_chat(&mut self, line: &str) {
++        #[cfg(feature = "java-mods")]
++        if crate::java_bridge::active() {
++            let lines = crate::java_bridge::call(&["chat", line]);
++            self.apply_java_lines(lines);
++        }
+         self.mods.mods.chat(line);
+         self.show_mod_output();
+     }
++    #[cfg(feature = "java-mods")]
++    fn java_tick(&mut self) {
++        if !crate::java_bridge::active() {
++            return;
++        }
++        let (player, clock) = match self.player.as_ref() {
++            Some(p) => (
++                format!(
++                    "{},{},{},{},{},{},{},{}",
++                    p.position.x,
++                    p.position.y,
++                    p.position.z,
++                    self.yaw,
++                    self.pitch,
++                    p.health.health(),
++                    p.health.food.food.max(0),
++                    self.dim.id()
++                ),
++                format!(
++                    "{},{}",
++                    self.world.game_time.max(0),
++                    self.world.day_time.max(0)
++                ),
++            ),
++            None => (String::new(), String::new()),
++        };
++        let ticks = self.ticks.to_string();
++        let lines = crate::java_bridge::call(&["tick", &ticks, &player, &clock]);
++        self.apply_java_lines(lines);
++        self.show_mod_output();
++    }
++
++    #[cfg(feature = "java-mods")]
++    fn java_command(&mut self, command: &str) -> bool {
++        if !crate::java_bridge::active() {
++            return false;
++        }
++        let (name, args) = command.split_once(' ').unwrap_or((command, ""));
++        if vanilla_command(name) {
++            return false;
++        }
++        let lines = crate::java_bridge::call(&["command", name, args]);
++        if lines.first().is_some_and(|l| l == "unknown") {
++            return false;
++        }
++        self.apply_java_lines(lines);
++        self.show_mod_output();
++        true
++    }
++
++    #[cfg(feature = "java-mods")]
++    fn apply_java_lines(&mut self, lines: Vec<String>) {
++        for line in lines {
++            let mut parts = line.split('\t');
++            match parts.next().unwrap_or_default() {
++                "log" => {
++                    let level = match parts.next().unwrap_or_default() {
++                        "DEBUG" => log::Level::Debug,
++                        "WARN" => log::Level::Warn,
++                        "ERROR" => log::Level::Error,
++                        _ => log::Level::Info,
++                    };
++                    log::log!(level, "[java mod] {}", parts.next().unwrap_or_default());
++                }
++                "chat" => self.mods.mods.push_output(Output::Chat {
++                    name: "Java".to_owned(),
++                    text: parts.next().unwrap_or_default().to_owned(),
++                }),
++                "cmd" => self.mods.mods.push_output(Output::Command {
++                    line: parts.next().unwrap_or_default().to_owned(),
++                }),
++                "feedback" => {
++                    let error = parts.next() == Some("1");
++                    self.mods.mods.push_output(Output::Feedback {
++                        text: parts.next().unwrap_or_default().to_owned(),
++                        error,
++                    });
++                }
++                "hud" => {
++                    let corner = match parts.next().unwrap_or_default() {
++                        "TOP_LEFT" => horizon_mods::Corner::TopLeft,
++                        "BOTTOM_LEFT" => horizon_mods::Corner::BottomLeft,
++                        "BOTTOM_RIGHT" => horizon_mods::Corner::BottomRight,
++                        _ => horizon_mods::Corner::TopRight,
++                    };
++                    let mut lines = Vec::new();
++                    while let (Some(color), Some(text)) = (parts.next(), parts.next()) {
++                        lines.push(horizon_mods::Line {
++                            text: text.to_owned(),
++                            color: color.parse().unwrap_or(0xFF_FFFF),
++                        });
++                    }
++                    self.mods
++                        .mods
++                        .set_external_panel(Some(horizon_mods::Panel { corner, lines }));
++                }
++                "hudclear" => self.mods.mods.set_external_panel(None),
++                _ => {}
++            }
++        }
++    }
+     /// What mods showed: client mods' lines into the chat, server mods'
+     /// to their players.
+     pub(super) fn show_mod_output(&mut self) {
 diff --git a/crates/horizon-client/src/official_install.rs b/crates/horizon-client/src/official_install.rs
 index 69ff64c..f288072 100644
 --- a/crates/horizon-client/src/official_install.rs
@@ -664,6 +1041,271 @@ index 0000000..8e34913
 +++ b/crates/horizon-jvm-host/java/bridge/META-INF/services/net.fabricmc.loader.impl.game.GameProvider
 @@ -0,0 +1 @@
 +dev.horizon.bridge.MiniGameProvider
+diff --git a/crates/horizon-jvm-host/java/bridge/dev/horizon/api/Horizon.java b/crates/horizon-jvm-host/java/bridge/dev/horizon/api/Horizon.java
+new file mode 100644
+index 0000000..292af82
+--- /dev/null
++++ b/crates/horizon-jvm-host/java/bridge/dev/horizon/api/Horizon.java
+@@ -0,0 +1,124 @@
++package dev.horizon.api;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.ConcurrentLinkedQueue;
++import java.util.concurrent.CopyOnWriteArrayList;
++
++/** Java API exposed by Horizon to Fabric mods running in its embedded JVM. */
++public final class Horizon {
++    private Horizon() {}
++
++    public record Player(double x, double y, double z, float yaw, float pitch, float health, int food,
++            String dimension) {}
++    public record Clock(long gameTime, long dayTime) {}
++    public record HudLine(String text, int color) {}
++    public enum Corner { TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_RIGHT }
++    public enum Level { DEBUG, INFO, WARN, ERROR }
++
++    @FunctionalInterface
++    public interface TickHandler {
++        void onTick(long tick);
++    }
++
++    @FunctionalInterface
++    public interface ChatHandler {
++        void onChat(String text);
++    }
++
++    @FunctionalInterface
++    public interface CommandHandler {
++        String run(String args) throws Exception;
++    }
++
++    static final int TEXT_MAX = 256;
++    static final int HUD_LINES = 16;
++    static final int OUTBOX_MAX = 256;
++    static final int COMMANDS_PER_CALL = 8;
++    static final int FAILURES_ALLOWED = 5;
++
++    static volatile Player player;
++    static volatile Clock clock;
++    static final List<Guarded<TickHandler>> TICK = new CopyOnWriteArrayList<>();
++    static final List<Guarded<ChatHandler>> CHAT = new CopyOnWriteArrayList<>();
++    static final Map<String, CommandHandler> COMMANDS = new ConcurrentHashMap<>();
++    static final ConcurrentLinkedQueue<String> OUTBOX = new ConcurrentLinkedQueue<>();
++
++    static final class Guarded<T> {
++        final T handler;
++        int failures;
++
++        Guarded(T handler) {
++            this.handler = handler;
++        }
++    }
++
++    public static Player player() {
++        return player;
++    }
++
++    public static Clock clock() {
++        return clock;
++    }
++
++    public static void onTick(TickHandler handler) {
++        TICK.add(new Guarded<>(handler));
++    }
++
++    public static void onChat(ChatHandler handler) {
++        CHAT.add(new Guarded<>(handler));
++    }
++
++    public static void registerCommand(String name, CommandHandler handler) {
++        String key = name == null ? "" : name.toLowerCase(Locale.ROOT);
++        if (!key.matches("[a-z0-9_-]{1,32}")) {
++            throw new IllegalArgumentException("Command name must match [a-z0-9_-]{1,32}: " + name);
++        }
++        COMMANDS.put(key, handler);
++    }
++
++    public static void log(Level level, String message) {
++        push("log\t" + level.name() + "\t" + clean(message));
++    }
++
++    public static void log(String message) {
++        log(Level.INFO, message);
++    }
++
++    public static void chat(String text) {
++        push("chat\t" + clean(text));
++    }
++
++    public static void runCommand(String line) {
++        push("cmd\t" + clean(line));
++    }
++
++    public static void setHud(Corner corner, List<HudLine> lines) {
++        StringBuilder out = new StringBuilder("hud\t").append(corner.name());
++        int count = 0;
++        for (HudLine line : new ArrayList<>(lines)) {
++            if (count++ == HUD_LINES) break;
++            out.append('\t').append(line.color() & 0xFFFFFF).append('\t').append(clean(line.text()));
++        }
++        push(out.toString());
++    }
++
++    public static void clearHud() {
++        push("hudclear");
++    }
++
++    static void push(String line) {
++        if (OUTBOX.size() < OUTBOX_MAX) {
++            OUTBOX.add(line);
++        }
++    }
++
++    static String clean(String text) {
++        if (text == null) return "";
++        String flat = text.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ');
++        return flat.length() > TEXT_MAX ? flat.substring(0, TEXT_MAX) : flat;
++    }
++}
+diff --git a/crates/horizon-jvm-host/java/bridge/dev/horizon/api/HorizonRuntime.java b/crates/horizon-jvm-host/java/bridge/dev/horizon/api/HorizonRuntime.java
+new file mode 100644
+index 0000000..3436c7f
+--- /dev/null
++++ b/crates/horizon-jvm-host/java/bridge/dev/horizon/api/HorizonRuntime.java
+@@ -0,0 +1,129 @@
++package dev.horizon.api;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++
++/** JNI entry point used by Horizon's game loop to exchange data with the Java API. */
++public final class HorizonRuntime {
++    private HorizonRuntime() {}
++
++    public static String[] call(String[] args) {
++        try {
++            if (args == null || args.length == 0) return new String[0];
++            switch (args[0]) {
++                case "tick":
++                    tick(args);
++                    break;
++                case "chat":
++                    if (args.length > 1) chat(args[1]);
++                    break;
++                case "command":
++                    if (args.length < 3) return new String[0];
++                    return command(args[1], args[2]);
++                case "commands":
++                    for (String name : Horizon.COMMANDS.keySet()) Horizon.push("command\t" + name);
++                    break;
++                default:
++                    break;
++            }
++        } catch (Throwable t) {
++            Horizon.push("log\tERROR\t" + Horizon.clean("Horizon runtime: " + t));
++        }
++        return drain(Integer.MAX_VALUE);
++    }
++
++    private static void tick(String[] args) {
++        Horizon.player = args.length > 2 ? parsePlayer(args[2]) : null;
++        Horizon.clock = args.length > 3 ? parseClock(args[3]) : null;
++        long tick = args.length > 1 ? parseLong(args[1]) : 0L;
++        for (Horizon.Guarded<Horizon.TickHandler> g : Horizon.TICK) {
++            try {
++                g.handler.onTick(tick);
++                g.failures = 0;
++            } catch (Throwable t) {
++                failed(Horizon.TICK, g, "tick handler", t);
++            }
++        }
++    }
++
++    private static void chat(String text) {
++        for (Horizon.Guarded<Horizon.ChatHandler> g : Horizon.CHAT) {
++            try {
++                g.handler.onChat(text);
++                g.failures = 0;
++            } catch (Throwable t) {
++                failed(Horizon.CHAT, g, "chat handler", t);
++            }
++        }
++    }
++
++    private static String[] command(String name, String args) {
++        Horizon.CommandHandler handler = Horizon.COMMANDS.get(name.toLowerCase(Locale.ROOT));
++        if (handler == null) return new String[] {"unknown"};
++        List<String> out = new ArrayList<>();
++        try {
++            String feedback = handler.run(args);
++            out.addAll(List.of(drain(Integer.MAX_VALUE)));
++            if (feedback != null && !feedback.isEmpty()) {
++                out.add("feedback\t0\t" + Horizon.clean(feedback));
++            }
++        } catch (Throwable t) {
++            out.addAll(List.of(drain(Integer.MAX_VALUE)));
++            out.add("feedback\t1\t" + Horizon.clean("/" + name + " failed: " + t));
++        }
++        return out.toArray(new String[0]);
++    }
++
++    private static String[] drain(int max) {
++        List<String> lines = new ArrayList<>();
++        int commands = 0;
++        String line;
++        while (lines.size() < max && (line = Horizon.OUTBOX.poll()) != null) {
++            if (line.startsWith("cmd\t") && commands++ >= Horizon.COMMANDS_PER_CALL) continue;
++            lines.add(line);
++        }
++        return lines.toArray(new String[0]);
++    }
++
++    private static <T> void failed(List<Horizon.Guarded<T>> list, Horizon.Guarded<T> g, String what,
++            Throwable t) {
++        g.failures++;
++        boolean removed = g.failures >= Horizon.FAILURES_ALLOWED;
++        if (removed) list.remove(g);
++        Horizon.push("log\tERROR\t" + Horizon.clean("Java mod " + what + " failed: " + t
++                + (removed ? " (removed after " + Horizon.FAILURES_ALLOWED + " failures)" : "")));
++    }
++
++    static Horizon.Player parsePlayer(String text) {
++        if (text == null || text.isEmpty()) return null;
++        String[] f = text.split(",", 8);
++        if (f.length < 8) return null;
++        try {
++            return new Horizon.Player(Double.parseDouble(f[0]), Double.parseDouble(f[1]), Double.parseDouble(f[2]),
++                    Float.parseFloat(f[3]), Float.parseFloat(f[4]), Float.parseFloat(f[5]),
++                    Integer.parseInt(f[6]), f[7]);
++        } catch (NumberFormatException e) {
++            return null;
++        }
++    }
++
++    static Horizon.Clock parseClock(String text) {
++        if (text == null || text.isEmpty()) return null;
++        String[] f = text.split(",", 2);
++        if (f.length < 2) return null;
++        try {
++            return new Horizon.Clock(Long.parseLong(f[0]), Long.parseLong(f[1]));
++        } catch (NumberFormatException e) {
++            return null;
++        }
++    }
++
++    private static long parseLong(String text) {
++        try {
++            return Long.parseLong(text);
++        } catch (NumberFormatException e) {
++            return 0L;
++        }
++    }
++}
 diff --git a/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniBoot.java b/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniBoot.java
 new file mode 100644
 index 0000000..a6c7645
@@ -1006,23 +1648,58 @@ index 0000000..6c19cf0
 +}
 diff --git a/crates/horizon-jvm-host/java/hello/dev/horizon/hellomod/HelloMod.java b/crates/horizon-jvm-host/java/hello/dev/horizon/hellomod/HelloMod.java
 new file mode 100644
-index 0000000..05bddf7
+index 0000000..497f741
 --- /dev/null
 +++ b/crates/horizon-jvm-host/java/hello/dev/horizon/hellomod/HelloMod.java
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,50 @@
 +package dev.horizon.hellomod;
 +
++import dev.horizon.api.Horizon;
++import java.util.List;
++import java.util.Locale;
 +import net.fabricmc.api.ModInitializer;
 +
 +/**
-+ * The smallest real Fabric mod: one entrypoint that records that it ran. It is the proof that
-+ * Fabric Loader found a mod jar and called its code inside Horizon on Android.
++ * The smallest real Fabric mod and example for Horizon's Java API.
 + */
 +public class HelloMod implements ModInitializer {
++    private static volatile boolean hud;
++
 +    @Override
 +    public void onInitialize() {
 +        System.setProperty("horizon.hello.ran", "yes");
 +        System.out.println("Hello from a Fabric mod inside Horizon!");
++        Horizon.log("Hello mod loaded: try /javahello and /javahello hud");
++        Horizon.registerCommand("javahello", HelloMod::command);
++        Horizon.onTick(HelloMod::tick);
++    }
++
++    private static String command(String args) {
++        if (args.trim().toLowerCase(Locale.ROOT).equals("hud")) {
++            hud = !hud;
++            if (!hud) Horizon.clearHud();
++            return "Java HUD " + (hud ? "on" : "off");
++        }
++        Horizon.Player p = Horizon.player();
++        if (p == null) return "Hello from Java! (no player yet)";
++        return String.format(Locale.ROOT, "Hello from Java! You are at %.1f %.1f %.1f in %s",
++                p.x(), p.y(), p.z(), p.dimension());
++    }
++
++    private static void tick(long tick) {
++        if (!hud || tick % 10 != 0) return;
++        Horizon.Player p = Horizon.player();
++        Horizon.Clock c = Horizon.clock();
++        if (p == null) {
++            Horizon.clearHud();
++            return;
++        }
++        long dayTime = c == null ? 0 : c.dayTime();
++        long minutes = ((dayTime / 1000 + 6) % 24) * 60 + (dayTime % 1000) * 60 / 1000;
++        Horizon.setHud(Horizon.Corner.TOP_RIGHT, List.of(
++                new Horizon.HudLine(String.format(Locale.ROOT, "XYZ %.1f %.1f %.1f", p.x(), p.y(), p.z()), 0xFFFFFF),
++                new Horizon.HudLine(p.dimension(), 0xAAAAAA),
++                new Horizon.HudLine(String.format(Locale.ROOT, "%02d:%02d", minutes / 60 % 24, minutes % 60), 0xFFFF55)));
 +    }
 +}
 diff --git a/crates/horizon-jvm-host/java/hello/fabric.mod.json b/crates/horizon-jvm-host/java/hello/fabric.mod.json
@@ -1848,19 +2525,59 @@ index 0000000..d75cbc4
 +    assert_eq!(home, dest);
 +    let _ = std::fs::remove_dir_all(&base);
 +}
+diff --git a/crates/horizon-mods/src/runtime.rs b/crates/horizon-mods/src/runtime.rs
+index cff4472..812983e 100644
+--- a/crates/horizon-mods/src/runtime.rs
++++ b/crates/horizon-mods/src/runtime.rs
+@@ -441,6 +441,8 @@ pub struct Mods {
+     /// Moves on whenever a mod starts or stops: the game resends the server
+     /// mods' commands to players when it changes.
+     generation: u64,
++    /// The HUD panel of mods that run outside the engine (the Java bridge).
++    external_panel: Option<Panel>,
+ }
+ 
+ impl Mods {
+@@ -952,6 +954,7 @@ impl Mods {
+         self.entries
+             .iter()
+             .filter_map(|e| e.run.as_ref()?.store.data().panel.as_ref())
++            .chain(self.external_panel.iter())
+     }
+     /// The running mods' corner panels (capability `render`), in load order.
+     pub fn corner_panels(&self) -> impl Iterator<Item = &CornerPanel> {
+@@ -1254,6 +1257,16 @@ impl Mods {
+             });
+         }
+     }
++    /// Queues output from a mod running outside the engine, such as the Java bridge.
++    pub fn push_output(&mut self, output: Output) {
++        self.out.push(output);
++    }
++
++    /// Sets or removes the HUD panel of mods running outside the engine.
++    pub fn set_external_panel(&mut self, panel: Option<Panel>) {
++        self.external_panel = panel;
++    }
++
+     /// What mods asked to show since the last call.
+     pub fn drain(&mut self) -> Vec<Output> {
+         std::mem::take(&mut self.out)
 diff --git a/docs/java-bridge-android.md b/docs/java-bridge-android.md
 new file mode 100644
-index 0000000..a9958a5
+index 0000000..d63e3ac
 --- /dev/null
 +++ b/docs/java-bridge-android.md
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,72 @@
 +# Java bridge on Android (experimental)
 +
 +Opt-in build feature `java-mods`. It runs Fabric mods on a real Java VM (OpenJDK 25) inside the
 +game process. Fabric downloads the verified Minecraft client jar and Java libraries, then uses
 +the version-matched intermediary mappings to remap the client jar for Fabric's classloader.
-+This does **not** launch Minecraft on the JVM or connect Java mod APIs to Horizon's native world,
-+registries, or renderer; mods that require those integrations are not expected to work yet.
++This does **not** launch Minecraft on the JVM or expose Minecraft's Java classes to mods. The
++included `dev.horizon.api.Horizon` API bridges selected player and clock state, tick/chat hooks,
++commands, chat/log output and HUD text; it does not yet expose block/entity registration,
++world-generation hooks, animal or plant spawning, or custom rendering.
 +
 +## Importing mods
 +
@@ -1893,6 +2610,18 @@ index 0000000..a9958a5
 +3. Logs `Java bridge: Fabric: <id> <version>` for every mod, then `proof horizon_hello ran=yes`.
 +4. If a start never finishes (crash or freeze), the next start skips the bridge once.
 +5. arm64 only. Any failure only logs; the game starts as usual.
++
++## Java API
++
++The bridge jar contains `dev.horizon.api.Horizon`, which Java mods can compile against. It exposes
++the local player and clock, tick and chat handlers, Java-owned slash commands, chat/log output,
++vanilla command requests and a text HUD panel. The calls are exchanged with the Rust game loop
++through `HorizonRuntime`; callbacks run on the game thread and should stay short.
++
++This is not a full Minecraft/Fabric client API. It does not register content or connect a
++Naturalist-style mod's entities, plants, world generation or renderer to Horizon's Rust engine.
++The bundled `horizon-hello.jar` demonstrates the available API with `/javahello` and
++`/javahello hud`.
 +
 +## Entrypoints and failures
 +
@@ -1947,10 +2676,10 @@ index 567f6db..ee76f93 100644
          report = self.inspect({'profiles/account.json': b'{}'}, {'assets/settings.json': b'{}'})
          self.assertEqual({f['kind'] for f in report['findings']}, {'private_file', 'unexpected_asset'})
 diff --git a/tools/android_build.py b/tools/android_build.py
-index ed2d68c..eb40bc6 100644
+index ed2d68c..5b778e1 100644
 --- a/tools/android_build.py
 +++ b/tools/android_build.py
-@@ -93,6 +93,54 @@ def engine_data(public=False):
+@@ -93,6 +93,55 @@ def engine_data(public=False):
      return output
  
  
@@ -1992,7 +2721,8 @@ index ed2d68c..eb40bc6 100644
 +        classes = build / part
 +        classes.mkdir(parents=True)
 +        sources = sorted(source_dir.rglob('*.java'))
-+        subprocess.run([str(javac), '--release', '17', '-Xlint:-options', '-cp', os.pathsep.join(str(j) for j in jars),
++        classpath = jars + ([build / 'bridge'] if part == 'hello' else [])
++        subprocess.run([str(javac), '--release', '17', '-Xlint:-options', '-cp', os.pathsep.join(str(j) for j in classpath),
 +                        '-d', str(classes), *map(str, sources)], check=True)
 +        with zipfile.ZipFile(out / f'horizon-{part}.jar', 'w', zipfile.ZIP_DEFLATED) as jar:
 +            for path in sorted(classes.rglob('*.class')):
@@ -2005,7 +2735,7 @@ index ed2d68c..eb40bc6 100644
  def main():
      parser = argparse.ArgumentParser(description=__doc__)
      parser.add_argument('--abi', choices=TARGETS, default='arm64-v8a')
-@@ -104,6 +144,7 @@ def main():
+@@ -104,6 +153,7 @@ def main():
      parser.add_argument('--rust-only', action='store_true', help='Build the Rust host without touching shared APK staging')
      parser.add_argument('--release-candidate', action='store_true', help='Build a non-debuggable candidate and audit privacy; this does not authorize redistribution of bundled game resources')
      parser.add_argument('--public', action='store_true', help='Distribution APK: generated tables only; original resources download from Mojang')
@@ -2013,7 +2743,7 @@ index ed2d68c..eb40bc6 100644
      parser.add_argument('--dev-build', help='Public, non-debuggable dev channel label (separate .dev package)')
      parser.add_argument('--dev-version-code', type=int, help='Monotonically increasing dev channel version code')
      parser.add_argument('--profile', choices=['release', 'fast', 'dev'], help='Public/candidate builds default to release (ThinLTO); local builds default to optimized fast')
-@@ -143,6 +184,10 @@ def main():
+@@ -143,6 +193,10 @@ def main():
      legacy = args.abi in ('armeabi-v7a', 'x86')
      min_sdk = 27 if legacy else 28
      features = ['--no-default-features', '--features', 'audio'] if legacy else []
@@ -2024,7 +2754,7 @@ index ed2d68c..eb40bc6 100644
      manifests = [(['-p', 'horizon-android'], features)]
      environment = dict(os.environ)
      environment['PATH'] = os.pathsep.join([str(ndk / 'bin'), str(args.java_home / 'bin'), environment['PATH']])
-@@ -190,6 +235,14 @@ def main():
+@@ -190,6 +244,14 @@ def main():
      staging = ROOT / '.local/android/gradle-jni' / args.abi
      staging.mkdir(parents=True, exist_ok=True)
      (staging / 'libhorizon_android_native.so').unlink(missing_ok=True)
@@ -2039,7 +2769,7 @@ index ed2d68c..eb40bc6 100644
      for name in ('libhorizon_android.so',):
          library = target_dir / target / ('debug' if args.profile == 'dev' else args.profile) / name
          if not library.is_file():
-@@ -205,6 +258,9 @@ def main():
+@@ -205,6 +267,9 @@ def main():
      shutil.copyfile(ROOT / 'LICENSE', assets / 'LICENSE.txt')
      shutil.copyfile(ROOT / 'THIRD_PARTY_NOTICES.md', assets / 'THIRD_PARTY_NOTICES.md')
      shutil.copyfile(engine_data(args.public), assets / 'engine-data.zip')
@@ -2049,7 +2779,7 @@ index ed2d68c..eb40bc6 100644
      controls = ROOT / '.local/android/bedrock-controls.zip'
      if not args.public and not controls.is_file():
          import sys
-@@ -234,7 +290,7 @@ def main():
+@@ -234,7 +299,7 @@ def main():
      run([*signer, 'verify', '--verbose', apk])
      if args.release_candidate:
          import sys
