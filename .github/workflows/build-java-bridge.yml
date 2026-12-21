@@ -63,6 +63,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             base/.local/ci-target
+            base/.local/bridge/lib
           key: java-bridge-${{ runner.os }}-${{ env.BASE_SHA }}-${{ github.sha }}
           restore-keys: |
             java-bridge-${{ runner.os }}-${{ env.BASE_SHA }}-

@@ -1950,7 +1950,7 @@ diff --git a/tools/android_build.py b/tools/android_build.py
 index ed2d68c..eb40bc6 100644
 --- a/tools/android_build.py
 +++ b/tools/android_build.py
-@@ -93,6 +93,46 @@ def engine_data(public=False):
+@@ -93,6 +93,54 @@ def engine_data(public=False):
      return output
  
  
@@ -1959,6 +1959,7 @@ index ed2d68c..eb40bc6 100644
 +
 +    Fabric Loader and its libraries come from the pinned list in fabric-libs.tsv (SHA-256 checked)."""
 +    import urllib.request
++    import time
 +    host = ROOT / 'crates/horizon-jvm-host'
 +    cache = ROOT / '.local/bridge/lib'
 +    cache.mkdir(parents=True, exist_ok=True)
@@ -1969,8 +1970,15 @@ index ed2d68c..eb40bc6 100644
 +        name, url, sha = line.split('\t')
 +        path = cache / name
 +        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != sha:
-+            with urllib.request.urlopen(url, timeout=120) as response:
-+                data = response.read()
++            for attempt in range(5):
++                try:
++                    with urllib.request.urlopen(url, timeout=120) as response:
++                        data = response.read()
++                    break
++                except urllib.error.HTTPError as error:
++                    if error.code != 429 or attempt == 4:
++                        raise
++                    time.sleep(2 ** attempt)
 +            if hashlib.sha256(data).hexdigest() != sha:
 +                raise RuntimeError(f'{name}: SHA-256 does not match the pinned value')
 +            path.write_bytes(data)
