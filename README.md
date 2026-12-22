@@ -9,3 +9,15 @@ entre num mundo e digite `/javahello` e `/javahello hud`.
 A API Java atual oferece comandos, HUD de texto, chat/log, posição do jogador, relógio e callbacks de tick/chat.
 Ela ainda não conecta registros de entidades/blocos nem geração de mundo ao motor Rust; portanto, mods como
 Naturalist ainda não adicionam animais ou plantas ao Horizon.
+
+## Experimento do servidor Java
+
+O patch também adiciona uma inicialização experimental de registries vanilla e um servidor Java espelho.
+Para habilitá-los, crie `vanilla-bootstrap.on` ou `mirror-server.on` dentro de `horizon-mods`. O servidor
+requer aceitação explícita da EULA: aceite em `java-game/eula.txt` ou crie `mirror-server-eula.on` em
+`horizon-mods`. Ele só pode escutar em `127.0.0.1`; o progresso fica em
+`java-game/mirror-status.txt`.
+
+Isso não conecta os registries Java ao mundo/renderizador Rust, nem faz os conteúdos aparecerem no
+Horizon. O servidor pode não iniciar quando o JAR de cliente da versão não inclui as classes de servidor;
+nesse caso, o motivo é registrado no arquivo de status e o jogo nativo continua funcionando.

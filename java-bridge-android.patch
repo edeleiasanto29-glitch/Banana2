@@ -26,6 +26,26 @@ index fb822a6..5112525 100644
              --sdk "$ANDROID_HOME" --java-home "${JAVA_HOME_17_X64:-$JAVA_HOME}" --gradle "$(command -v gradle)" \
              --ndk-version 28.2.13676358 --build-tools-version 35.0.0 \
              --dev-build "${GITHUB_RUN_NUMBER}.${GITHUB_SHA:0:12}" \
+diff --git a/BANANA2-SOURCE-BUNDLE.txt b/BANANA2-SOURCE-BUNDLE.txt
+new file mode 100644
+index 0000000..f81dda2
+--- /dev/null
++++ b/BANANA2-SOURCE-BUNDLE.txt
+@@ -0,0 +1,14 @@
++Horizon Android + Java bridge + Java API
++
++Base: GoyDevv/Horizon-Android
++Pinned commit: 5ad955a955f3c8ab63da3b7e0cbd26924f38e964
++Applied overlay: latest java-bridge-android.patch from edeleiasanto29-glitch/Banana2
++License: MIT; see LICENSE and THIRD_PARTY_NOTICES.md.
++
++The bridge API currently provides player and clock state, tick/chat callbacks,
++commands, chat/log output, and a text HUD. It does not currently connect Java
++mods' entity/block registrations or world-generation hooks to Horizon's Rust
++engine, so Naturalist-style animals and plants are not yet integrated.
++
++This bundle contains the complete source tree and is intended for local
++development. It excludes generated build output and private app/user data.
 diff --git a/Cargo.lock b/Cargo.lock
 index 3519b3b..613c297 100644
 --- a/Cargo.lock
@@ -278,7 +298,7 @@ index e6b738c..ff679ce 100644
  
  [lints]
 diff --git a/crates/horizon-client/src/android_main.rs b/crates/horizon-client/src/android_main.rs
-index 0aacf3f..b23b563 100644
+index 0aacf3f..b796671 100644
 --- a/crates/horizon-client/src/android_main.rs
 +++ b/crates/horizon-client/src/android_main.rs
 @@ -219,6 +219,24 @@ fn android_main(app: AndroidApp) {
@@ -306,7 +326,7 @@ index 0aacf3f..b23b563 100644
      if let Ok(vm) = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) } {
          secure_store::initialize(vm);
      }
-@@ -289,3 +307,235 @@ fn android_main(app: AndroidApp) {
+@@ -289,3 +307,269 @@ fn android_main(app: AndroidApp) {
      drop(launcher);
      drop(_exit_guard);
  }
@@ -484,13 +504,22 @@ index 0aacf3f..b23b563 100644
 +        let _ = std::fs::create_dir_all(&game_dir);
 +        let client_jar = java_artifacts.client_jar.to_string_lossy().into_owned();
 +
-+        let heap_mb = horizon_jvm_host::android_heap_limit_mb(total_ram_mb());
++        let mirror_on = mods_dir.join("mirror-server.on").is_file();
++        let heap_mb = if mirror_on {
++            horizon_jvm_host::android_mirror_heap_limit_mb(total_ram_mb())
++        } else {
++            horizon_jvm_host::android_heap_limit_mb(total_ram_mb())
++        };
 +        let mut config = JvmConfig::new(runtime);
 +        config.classpath = classpath;
 +        config.tmp_dir = Some(tmp_dir);
 +        config.max_heap_mb = heap_mb;
 +        // A phone has no use for G1's footprint.
 +        config.extra_options.push("-XX:+UseSerialGC".into());
++        if mirror_on {
++            config.extra_options.push(format!("-Duser.dir={}", game_dir.display()));
++            config.extra_options.push("-Djava.net.preferIPv4Stack=true".into());
++        }
 +        if !add_mods.is_empty() {
 +            let joined = add_mods.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join(":");
 +            config.extra_options.push(format!("-Dfabric.addMods={joined}"));
@@ -521,7 +550,32 @@ index 0aacf3f..b23b563 100644
 +            log::info!("Java bridge: Fabric: {line}");
 +        }
 +        ACTIVE.store(true, Ordering::Relaxed);
++        if mirror_on {
++            spawn_mirror_status_tail(game_dir.join("mirror-status.txt"));
++        }
 +        Ok(())
++    }
++
++    fn spawn_mirror_status_tail(status: PathBuf) {
++        let spawned = std::thread::Builder::new().name("java-mirror-status".into()).spawn(move || {
++            let mut seen = 0usize;
++            loop {
++                std::thread::sleep(std::time::Duration::from_secs(3));
++                if let Ok(text) = std::fs::read_to_string(&status) {
++                    let lines: Vec<&str> = text.lines().collect();
++                    if seen > lines.len() {
++                        seen = 0;
++                    }
++                    for line in lines.iter().skip(seen) {
++                        log::info!("Java bridge: mirror: {line}");
++                    }
++                    seen = lines.len();
++                }
++            }
++        });
++        if let Err(e) = spawned {
++            log::warn!("Java bridge: could not start the mirror status reader: {e}");
++        }
 +    }
 +
 +    #[cfg(target_arch = "aarch64")]
@@ -1306,12 +1360,139 @@ index 0000000..3436c7f
 +        }
 +    }
 +}
+diff --git a/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/EventProbe.java b/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/EventProbe.java
+new file mode 100644
+index 0000000..3396667
+--- /dev/null
++++ b/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/EventProbe.java
+@@ -0,0 +1,121 @@
++package dev.horizon.bridge;
++
++import java.lang.reflect.InvocationHandler;
++import java.lang.reflect.Method;
++import java.lang.reflect.Modifier;
++import java.lang.reflect.Proxy;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.List;
++import java.util.concurrent.atomic.AtomicLong;
++
++/** Reflective counters for common Fabric server and block events. */
++final class EventProbe {
++    static final String FLAG = "event-probe.on";
++
++    private static final AtomicLong STARTED = new AtomicLong();
++    private static final AtomicLong TICKS = new AtomicLong();
++    private static final AtomicLong JOINS = new AtomicLong();
++    private static final AtomicLong USES = new AtomicLong();
++    private static final AtomicLong BREAKS = new AtomicLong();
++
++    private EventProbe() {}
++
++    static boolean enabled(Path modsDir, boolean mirrorOn) {
++        return mirrorOn || Boolean.getBoolean("horizon.bridge.probe") || Files.isRegularFile(modsDir.resolve(FLAG));
++    }
++
++    static int install(ClassLoader loader, List<String> lines) {
++        String life = "net.fabricmc.fabric.api.event.lifecycle.v1.";
++        String net = "net.fabricmc.fabric.api.networking.v1.";
++        String player = "net.fabricmc.fabric.api.event.player.";
++        int ok = 0;
++        ok += hook(loader, lines, "server-started", life + "ServerLifecycleEvents", "SERVER_STARTED",
++                life + "ServerLifecycleEvents$ServerStarted", STARTED);
++        ok += hook(loader, lines, "server-tick", life + "ServerTickEvents", "END_SERVER_TICK",
++                life + "ServerTickEvents$EndTick", TICKS);
++        ok += hook(loader, lines, "player-join", net + "ServerPlayConnectionEvents", "JOIN",
++                net + "ServerPlayConnectionEvents$Join", JOINS);
++        ok += hook(loader, lines, "block-use", player + "UseBlockCallback", "EVENT",
++                player + "UseBlockCallback", USES);
++        ok += hook(loader, lines, "block-break", player + "PlayerBlockBreakEvents", "AFTER",
++                player + "PlayerBlockBreakEvents$After", BREAKS);
++        lines.add("event probe: " + ok + "/5 hooks");
++        startReporter();
++        return ok;
++    }
++
++    private static int hook(ClassLoader loader, List<String> lines, String name, String holderName, String field,
++            String listenerName, AtomicLong counter) {
++        try {
++            Class<?> holder = Class.forName(holderName, true, loader);
++            Object event = holder.getField(field).get(null);
++            Class<?> listener = Class.forName(listenerName, true, loader);
++            Method abstractMethod = null;
++            for (Method method : listener.getMethods()) {
++                if (Modifier.isAbstract(method.getModifiers())) {
++                    abstractMethod = method;
++                    break;
++                }
++            }
++            if (abstractMethod == null) {
++                lines.add("event probe " + name + " skipped: no listener method");
++                return 0;
++            }
++            Object pass = null;
++            Class<?> returned = abstractMethod.getReturnType();
++            if (returned != void.class) {
++                try {
++                    pass = returned.getField("PASS").get(null);
++                } catch (ReflectiveOperationException e) {
++                    lines.add("event probe " + name + " skipped: no PASS value on " + returned.getName());
++                    return 0;
++                }
++            }
++            final Object result = pass;
++            InvocationHandler handler = (proxy, method, args) -> {
++                if (method.getDeclaringClass() == Object.class) {
++                    switch (method.getName()) {
++                        case "equals": return proxy == args[0];
++                        case "hashCode": return System.identityHashCode(proxy);
++                        default: return "horizon-event-probe:" + name;
++                    }
++                }
++                counter.incrementAndGet();
++                return result;
++            };
++            Object proxy = Proxy.newProxyInstance(loader, new Class<?>[] {listener}, handler);
++            Class<?> eventClass = Class.forName("net.fabricmc.fabric.api.event.Event", true, loader);
++            eventClass.getMethod("register", Object.class).invoke(event, proxy);
++            lines.add("event probe " + name + " hooked");
++            return 1;
++        } catch (Throwable t) {
++            lines.add("event probe " + name + " not hooked: " + MiniBoot.describeForLog(t));
++            return 0;
++        }
++    }
++
++    private static void startReporter() {
++        Thread reporter = new Thread(() -> {
++            String last = "";
++            long lastBeat = System.nanoTime();
++            while (true) {
++                try {
++                    Thread.sleep(5000);
++                } catch (InterruptedException e) {
++                    return;
++                }
++                String now = "started=" + STARTED.get() + " join=" + JOINS.get()
++                        + " use=" + USES.get() + " break=" + BREAKS.get();
++                boolean beat = System.nanoTime() - lastBeat > 60_000_000_000L;
++                if (!now.equals(last) || (beat && TICKS.get() > 0)) {
++                    last = now;
++                    lastBeat = System.nanoTime();
++                    MirrorServer.status("events " + now + " tick=" + TICKS.get());
++                }
++            }
++        }, "horizon-event-probe");
++        reporter.setDaemon(true);
++        reporter.start();
++    }
++}
 diff --git a/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniBoot.java b/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniBoot.java
 new file mode 100644
-index 0000000..a6c7645
+index 0000000..00cdc1f
 --- /dev/null
 +++ b/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniBoot.java
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,253 @@
 +package dev.horizon.bridge;
 +
 +import java.io.File;
@@ -1324,6 +1505,7 @@ index 0000000..a6c7645
 +import java.util.function.Consumer;
 +
 +import net.fabricmc.api.ClientModInitializer;
++import net.fabricmc.api.DedicatedServerModInitializer;
 +import net.fabricmc.api.EnvType;
 +import net.fabricmc.api.ModInitializer;
 +import net.fabricmc.loader.api.ModContainer;
@@ -1391,9 +1573,15 @@ index 0000000..a6c7645
 +        Knot knot = new Knot(EnvType.CLIENT);
 +        knot.init(new String[0]);
 +        FabricLoaderImpl loader = FabricLoaderImpl.INSTANCE;
++        List<String> lines = new ArrayList<>();
++        Path mods = Paths.get(modsDir);
++        MirrorServer.init(game);
++        boolean mirrorOn = MirrorServer.enabled(mods);
++        boolean bootstrapOn = mirrorOn || Files.isRegularFile(mods.resolve("vanilla-bootstrap.on"));
++        ClassLoader gameLoader = gameClassLoader(knot);
++        boolean bootstrapped = !bootstrapOn || bootstrapGame(gameLoader, lines);
 +        loader.prepareModInit(game, null);
 +
-+        List<String> lines = new ArrayList<>();
 +        for (ModContainer mod : loader.getAllMods()) {
 +            lines.add(mod.getMetadata().getId() + " " + mod.getMetadata().getVersion().getFriendlyString());
 +        }
@@ -1406,11 +1594,35 @@ index 0000000..a6c7645
 +                    ClientModInitializer::onInitializeClient, lines);
 +        }
 +
++        int[] serverRun = {0, 0};
++        if (mirrorOn && bootstrapped) {
++            serverRun = invoke(loader, "server", DedicatedServerModInitializer.class,
++                    DedicatedServerModInitializer::onInitializeServer, lines);
++        }
++
++        if (bootstrapped && bootstrapOn) {
++            freezeRegistries(gameLoader, lines);
++        }
++        if (EventProbe.enabled(mods, mirrorOn)) {
++            EventProbe.install(gameLoader, lines);
++        }
++        String mirror = "off";
++        if (mirrorOn) {
++            if (!bootstrapped) {
++                lines.add("mirror server not started: vanilla bootstrap failed");
++            } else {
++                mirror = MirrorServer.launch(gameLoader, mods, game, lines) ? "launching" : "failed";
++            }
++        }
++
 +        Runtime rt = Runtime.getRuntime();
 +        long usedMb = (rt.totalMemory() - rt.freeMemory()) >> 20;
 +        long maxMb = rt.maxMemory() >> 20;
 +        lines.add("summary main ok=" + main[0] + " failed=" + main[1]
 +                + (clientOn ? " client ok=" + clientRun[0] + " failed=" + clientRun[1] : " client off")
++                + (bootstrapOn ? (bootstrapped ? " bootstrap ok" : " bootstrap failed") : " bootstrap off")
++                + (mirrorOn ? " server ok=" + serverRun[0] + " failed=" + serverRun[1] : "")
++                + " mirror " + mirror
 +                + " heap=" + usedMb + "/" + maxMb + " MB, " + ((System.nanoTime() - began) / 1_000_000) + " ms");
 +        String ran = System.getProperty("horizon.hello.ran");
 +        lines.add("proof horizon_hello ran=" + (ran == null ? "no" : ran));
@@ -1419,6 +1631,69 @@ index 0000000..a6c7645
 +
 +    private static boolean clientEntrypointsEnabled(Path modsDir) {
 +        return Boolean.getBoolean("horizon.bridge.client") || Files.isRegularFile(modsDir.resolve(CLIENT_FLAG));
++    }
++
++    private static ClassLoader gameClassLoader(Knot knot) {
++        for (String methodName : new String[] {"getClassLoader", "getTargetClassLoader"}) {
++            try {
++                Object value = knot.getClass().getMethod(methodName).invoke(knot);
++                if (value instanceof ClassLoader loader) return loader;
++            } catch (ReflectiveOperationException ignored) {
++                // Try the next known loader accessor.
++            }
++        }
++        ClassLoader context = Thread.currentThread().getContextClassLoader();
++        return context == null ? MiniBoot.class.getClassLoader() : context;
++    }
++
++    private static boolean bootstrapGame(ClassLoader loader, List<String> lines) {
++        try {
++            Class<?> shared = Class.forName("net.minecraft.SharedConstants", true, loader);
++            try {
++                shared.getMethod("tryDetectVersion").invoke(null);
++            } catch (NoSuchMethodException ignored) {
++                // Some game versions detect their version during bootstrap.
++            }
++            Class<?> bootstrap = Class.forName("net.minecraft.server.Bootstrap", true, loader);
++            bootstrap.getMethod("bootStrap").invoke(null);
++            lines.add("vanilla bootstrap: bootStrap ok");
++            return true;
++        } catch (Throwable t) {
++            lines.add("vanilla bootstrap failed: " + describe(unwrap(t)));
++            return false;
++        }
++    }
++
++    private static void freezeRegistries(ClassLoader loader, List<String> lines) {
++        try {
++            Class<?> registries = Class.forName("net.minecraft.core.registries.BuiltInRegistries", true, loader);
++            int frozen = 0;
++            for (java.lang.reflect.Field field : registries.getFields()) {
++                if (!java.lang.reflect.Modifier.isStatic(field.getModifiers())) continue;
++                Object value = field.get(null);
++                if (value == null) continue;
++                try {
++                    value.getClass().getMethod("freeze").invoke(value);
++                    frozen++;
++                } catch (NoSuchMethodException ignored) {
++                    // This field is not a mutable registry.
++                }
++            }
++            lines.add("vanilla registries frozen: " + frozen);
++        } catch (Throwable t) {
++            lines.add("vanilla registry freeze failed: " + describe(unwrap(t)));
++        }
++    }
++
++    private static Throwable unwrap(Throwable t) {
++        while (t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null) {
++            t = t.getCause();
++        }
++        return t;
++    }
++
++    static String describeForLog(Throwable t) {
++        return describe(unwrap(t));
 +    }
 +
 +    /**
@@ -1644,6 +1919,291 @@ index 0000000..6c19cf0
 +    @Override
 +    public String[] getLaunchArguments(boolean sanitize) {
 +        return new String[0];
++    }
++}
+diff --git a/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MirrorServer.java b/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MirrorServer.java
+new file mode 100644
+index 0000000..9da7943
+--- /dev/null
++++ b/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MirrorServer.java
+@@ -0,0 +1,279 @@
++package dev.horizon.bridge;
++
++import java.io.IOException;
++import java.lang.reflect.Method;
++import java.net.InetSocketAddress;
++import java.net.Socket;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.Paths;
++import java.nio.file.StandardOpenOption;
++import java.util.List;
++import java.util.Properties;
++import java.io.InputStream;
++import java.io.OutputStream;
++
++/** Opt-in launcher and status watcher for Minecraft's Java server classes. */
++final class MirrorServer {
++    static final String FLAG = "mirror-server.on";
++    static final String EULA_FLAG = "mirror-server-eula.on";
++    static final int DEFAULT_PORT = 25599;
++    private static final String STATUS_FILE = "mirror-status.txt";
++    private static final long WATCH_LIMIT_NANOS = 15L * 60L * 1_000_000_000L;
++    private static volatile Path statusPath;
++    private static volatile long statusBegan = System.nanoTime();
++
++    private MirrorServer() {}
++
++    static boolean enabled(Path modsDir) {
++        return Boolean.getBoolean("horizon.bridge.mirror") || Files.isRegularFile(modsDir.resolve(FLAG));
++    }
++
++    static int port() {
++        int port = Integer.getInteger("horizon.mirror.port", DEFAULT_PORT);
++        if (port < 1 || port > 65535) {
++            throw new IllegalArgumentException("horizon.mirror.port must be between 1 and 65535");
++        }
++        return port;
++    }
++
++    static void init(Path gameDir) {
++        statusPath = gameDir.resolve(STATUS_FILE);
++        statusBegan = System.nanoTime();
++        try {
++            Files.write(statusPath, new byte[0]);
++        } catch (IOException ignored) {
++            // Status is best effort.
++        }
++    }
++
++    static synchronized void status(String line) {
++        Path path = statusPath;
++        if (path == null) return;
++        String stamped = "[+" + ((System.nanoTime() - statusBegan) / 1_000_000_000L) + "s] " + line + "\n";
++        try {
++            Files.write(path, stamped.getBytes(StandardCharsets.UTF_8),
++                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
++        } catch (IOException ignored) {
++            // Status is best effort.
++        }
++    }
++
++    static boolean launch(ClassLoader gameLoader, Path modsDir, Path gameDir, List<String> lines) {
++        try {
++            int port = port();
++            writeDefaultProperties(gameDir, port);
++            if (!acceptEula(modsDir, gameDir)) {
++                String why = "mirror server off: Mojang's EULA (https://aka.ms/MinecraftEULA) is not accepted; "
++                        + "create an empty file named " + EULA_FLAG + " in horizon-mods to accept it";
++                lines.add(why);
++                status(why);
++                return false;
++            }
++            Path guard = gameDir.resolve("mirror-server.starting");
++            if (Files.exists(guard)) {
++                Files.deleteIfExists(guard);
++                String why = "mirror server skipped: the last start did not finish (the next start tries again)";
++                lines.add(why);
++                status(why);
++                return false;
++            }
++            Files.write(guard, new byte[0]);
++            String userDir = System.getProperty("user.dir");
++            Path resolved = userDir == null ? null : Paths.get(userDir).toAbsolutePath().normalize();
++            if (!gameDir.equals(resolved)) {
++                status("warning: user.dir is " + userDir + ", expected " + gameDir);
++            }
++            configureLogging(gameLoader, gameDir);
++            Class<?> main = Class.forName("net.minecraft.server.Main", true, gameLoader);
++            Method entry = main.getMethod("main", String[].class);
++            String[] args = {"--nogui", "--port", String.valueOf(port), "--universe", gameDir.toString()};
++            long began = System.nanoTime();
++            Thread launcher = new Thread(() -> {
++                try {
++                    entry.invoke(null, (Object) args);
++                    status("Main returned after " + ((System.nanoTime() - began) / 1_000_000) + " ms");
++                } catch (Throwable t) {
++                    status("Main failed: " + MiniBoot.describeForLog(t));
++                }
++            }, "horizon-mirror-launch");
++            launcher.setContextClassLoader(gameLoader);
++            launcher.setDaemon(true);
++            launcher.start();
++            watch(gameDir, guard, port, launcher);
++            String text = "mirror server launching on 127.0.0.1:" + port + " (progress in " + statusPath + ")";
++            lines.add(text);
++            status(text);
++            return true;
++        } catch (ClassNotFoundException e) {
++            String why = "mirror server failed: " + e.getMessage()
++                    + " is not in the client jar (the mirror server needs the server classes)";
++            lines.add(why);
++            status(why);
++            return false;
++        } catch (Throwable t) {
++            String why = "mirror server failed to launch: " + MiniBoot.describeForLog(t);
++            lines.add(why);
++            status(why);
++            return false;
++        }
++    }
++
++    private static void writeDefaultProperties(Path gameDir, int port) throws IOException {
++        Path file = gameDir.resolve("server.properties");
++        Properties properties = new Properties();
++        if (Files.isRegularFile(file)) {
++            try (InputStream input = Files.newInputStream(file)) {
++                properties.load(input);
++            }
++        } else {
++            properties.setProperty("online-mode", "false");
++            properties.setProperty("enforce-secure-profile", "false");
++            properties.setProperty("network-compression-threshold", "-1");
++            properties.setProperty("view-distance", "4");
++            properties.setProperty("simulation-distance", "4");
++            properties.setProperty("spawn-protection", "0");
++            properties.setProperty("max-players", "4");
++            properties.setProperty("sync-chunk-writes", "false");
++            properties.setProperty("motd", "Horizon mirror server");
++        }
++        properties.setProperty("server-ip", "127.0.0.1");
++        properties.setProperty("server-port", String.valueOf(port));
++        try (OutputStream output = Files.newOutputStream(file)) {
++            properties.store(output, "Horizon mirror server; network binding is loopback-only");
++        }
++    }
++
++    private static boolean acceptEula(Path modsDir, Path gameDir) throws IOException {
++        Path eula = gameDir.resolve("eula.txt");
++        if (Files.isRegularFile(modsDir.resolve(EULA_FLAG))) {
++            Files.write(eula, "eula=true\n".getBytes(StandardCharsets.UTF_8));
++            return true;
++        }
++        return Files.isRegularFile(eula)
++                && new String(Files.readAllBytes(eula), StandardCharsets.UTF_8).contains("eula=true");
++    }
++
++    private static void configureLogging(ClassLoader gameLoader, Path gameDir) {
++        try {
++            Path logs = gameDir.resolve("logs");
++            Files.createDirectories(logs);
++            String xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++                    + "<Configuration status=\"WARN\">\n"
++                    + "  <Appenders>\n"
++                    + "    <File name=\"File\" fileName=\"" + logs.resolve("latest.log") + "\" append=\"false\">\n"
++                    + "      <PatternLayout pattern=\"[%d{HH:mm:ss}] [%t/%level] (%logger{1}) %msg{nolookups}%n\"/>\n"
++                    + "    </File>\n"
++                    + "  </Appenders>\n"
++                    + "  <Loggers>\n"
++                    + "    <Root level=\"info\"><AppenderRef ref=\"File\"/></Root>\n"
++                    + "  </Loggers>\n"
++                    + "</Configuration>\n";
++            Path config = gameDir.resolve("log4j2-mirror.xml");
++            Files.write(config, xml.getBytes(StandardCharsets.UTF_8));
++            Class<?> configurator = Class.forName("org.apache.logging.log4j.core.config.Configurator", true, gameLoader);
++            configurator.getMethod("initialize", String.class, String.class)
++                    .invoke(null, "horizon-mirror", config.toString());
++        } catch (Throwable t) {
++            status("log file not configured: " + MiniBoot.describeForLog(t));
++        }
++    }
++
++    private static void watch(Path gameDir, Path guard, int port, Thread launcher) {
++        Thread watcher = new Thread(() -> {
++            Path log = gameDir.resolve("logs").resolve("latest.log");
++            long began = System.nanoTime();
++            boolean mainReported = false;
++            String lastLine = "";
++            while (System.nanoTime() - began < WATCH_LIMIT_NANOS) {
++                try {
++                    Thread.sleep(2000);
++                } catch (InterruptedException e) {
++                    return;
++                }
++                String text = readLog(log);
++                if (text != null) {
++                    String last = lastLine(text);
++                    if (!last.equals(lastLine)) {
++                        lastLine = last;
++                        status("server: " + last);
++                    }
++                    if (text.contains("Done (")) {
++                        ready(guard, port, began);
++                        return;
++                    }
++                    if (text.contains("You need to agree to the EULA")
++                            || text.contains("Failed to start the minecraft server")
++                            || text.contains("OutOfMemoryError")) {
++                        status("mirror server stopped with an error; see " + log);
++                        deleteQuietly(guard);
++                        return;
++                    }
++                } else if (probe(port)) {
++                    ready(guard, port, began);
++                    return;
++                }
++                if (!mainReported && !launcher.isAlive()) {
++                    mainReported = true;
++                    status("Main finished; Server thread alive=" + serverThreadAlive());
++                }
++                if (mainReported && !serverThreadAlive() && System.nanoTime() - began > 60_000_000_000L) {
++                    status("mirror server is not running (see " + log + ")");
++                    deleteQuietly(guard);
++                    return;
++                }
++            }
++            status("mirror server still not ready after 15 minutes");
++        }, "horizon-mirror-watch");
++        watcher.setDaemon(true);
++        watcher.start();
++    }
++
++    private static void ready(Path guard, int port, long began) {
++        deleteQuietly(guard);
++        status("mirror server ready on 127.0.0.1:" + port + " after "
++                + ((System.nanoTime() - began) / 1_000_000_000L) + " s: add that address in the server list");
++    }
++
++    private static boolean serverThreadAlive() {
++        for (Thread thread : Thread.getAllStackTraces().keySet()) {
++            if ("Server thread".equals(thread.getName()) && thread.isAlive()) return true;
++        }
++        return false;
++    }
++
++    private static boolean probe(int port) {
++        try (Socket socket = new Socket()) {
++            socket.connect(new InetSocketAddress("127.0.0.1", port), 300);
++            return true;
++        } catch (IOException e) {
++            return false;
++        }
++    }
++
++    private static String readLog(Path log) {
++        try {
++            if (!Files.isRegularFile(log)) return null;
++            return new String(Files.readAllBytes(log), StandardCharsets.UTF_8);
++        } catch (IOException e) {
++            return null;
++        }
++    }
++
++    private static String lastLine(String text) {
++        String[] parts = text.split("\n");
++        for (int i = parts.length - 1; i >= 0; i--) {
++            if (!parts[i].trim().isEmpty()) return parts[i].trim();
++        }
++        return "";
++    }
++
++    private static void deleteQuietly(Path path) {
++        try {
++            Files.deleteIfExists(path);
++        } catch (IOException ignored) {
++            // Best effort.
++        }
 +    }
 +}
 diff --git a/crates/horizon-jvm-host/java/hello/dev/horizon/hellomod/HelloMod.java b/crates/horizon-jvm-host/java/hello/dev/horizon/hellomod/HelloMod.java
@@ -1978,10 +2538,10 @@ index 0000000..1fb6d45
 +}
 diff --git a/crates/horizon-jvm-host/src/lib.rs b/crates/horizon-jvm-host/src/lib.rs
 new file mode 100644
-index 0000000..c603f42
+index 0000000..6dd975a
 --- /dev/null
 +++ b/crates/horizon-jvm-host/src/lib.rs
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,347 @@
 +//! The base of Horizon's optional Java bridge: one Java VM inside the game process.
 +//!
 +//! The runtime (an OpenJDK 25 `JAVA_HOME`) is never linked: `libjvm` is loaded with `dlopen` at
@@ -2096,6 +2656,11 @@ index 0000000..c603f42
 +/// Conservative maximum Java heap for the Android game process.
 +pub fn android_heap_limit_mb(total_ram_mb: u32) -> u32 {
 +    (total_ram_mb / 16).clamp(192, 256)
++}
++
++/// Heap for the opt-in mirror server sharing the VM with Horizon.
++pub fn android_mirror_heap_limit_mb(total_ram_mb: u32) -> u32 {
++    (total_ram_mb / 6).clamp(512, 768)
 +}
 +
 +/// Loads `paths` in dependency order without knowing it: a library whose own dependencies are not
@@ -2565,10 +3130,10 @@ index cff4472..812983e 100644
          std::mem::take(&mut self.out)
 diff --git a/docs/java-bridge-android.md b/docs/java-bridge-android.md
 new file mode 100644
-index 0000000..d63e3ac
+index 0000000..6f3df12
 --- /dev/null
 +++ b/docs/java-bridge-android.md
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,96 @@
 +# Java bridge on Android (experimental)
 +
 +Opt-in build feature `java-mods`. It runs Fabric mods on a real Java VM (OpenJDK 25) inside the
@@ -2641,6 +3206,30 @@ index 0000000..d63e3ac
 +
 +Jars in sub-folders of `horizon-mods` (up to two levels down) count as mods too: the bridge adds
 +them to Fabric by path, since Fabric only scans the top level of the folder itself.
++
++## Experimental vanilla bootstrap and mirror server
++
++Creating an empty `vanilla-bootstrap.on` file in `horizon-mods` opts into calling Minecraft's
++reflective vanilla bootstrap and freezing its built-in registries before server entrypoints run.
++This bootstrap is also enabled automatically by `mirror-server.on`. It is not a native Horizon
++content API: the Java registries remain separate from the Rust world's registries and renderer.
++
++Creating `mirror-server.on` additionally opts into the experimental Java server launcher. It
++raises the Java heap target to 512–768 MB, writes status to `java-game/mirror-status.txt` and
++starts a best-effort event probe. If the server classes are available in the loaded game jar, the
++server binds only to `127.0.0.1:25599`; any existing `server.properties` is also forced to that
++loopback address and port. The `horizon.mirror.port` JVM property can select a different local
++port. The Rust client does not automatically connect to this server or import its content.
++
++The Minecraft EULA must be accepted before the Java server starts. Either accept it in
++`java-game/eula.txt`, or create an empty `mirror-server-eula.on` file in `horizon-mods` to record
++that acceptance; the bridge does not accept it silently. This is experimental and may not start
++for versions whose client jar does not include `net.minecraft.server.Main`; in that case the
++reason is recorded in `mirror-status.txt` and the Horizon game continues without the server.
++
++Creating `event-probe.on` opts into event counters without starting the mirror server. The probe
++uses reflection for common Fabric server lifecycle, server tick, player join, block-use and
++block-break events; unavailable hooks are reported rather than preventing Fabric startup.
 diff --git a/tests/test_android_release_audit.py b/tests/test_android_release_audit.py
 index 567f6db..ee76f93 100644
 --- a/tests/test_android_release_audit.py
