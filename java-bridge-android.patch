@@ -298,7 +298,7 @@ index e6b738c..ff679ce 100644
  
  [lints]
 diff --git a/crates/horizon-client/src/android_main.rs b/crates/horizon-client/src/android_main.rs
-index 0aacf3f..b796671 100644
+index 0aacf3f..0a329d6 100644
 --- a/crates/horizon-client/src/android_main.rs
 +++ b/crates/horizon-client/src/android_main.rs
 @@ -219,6 +219,24 @@ fn android_main(app: AndroidApp) {
@@ -326,7 +326,7 @@ index 0aacf3f..b796671 100644
      if let Ok(vm) = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) } {
          secure_store::initialize(vm);
      }
-@@ -289,3 +307,269 @@ fn android_main(app: AndroidApp) {
+@@ -289,3 +307,272 @@ fn android_main(app: AndroidApp) {
      drop(launcher);
      drop(_exit_guard);
  }
@@ -505,8 +505,11 @@ index 0aacf3f..b796671 100644
 +        let client_jar = java_artifacts.client_jar.to_string_lossy().into_owned();
 +
 +        let mirror_on = mods_dir.join("mirror-server.on").is_file();
++        let bootstrap_on = mirror_on || mods_dir.join("vanilla-bootstrap.on").is_file();
 +        let heap_mb = if mirror_on {
 +            horizon_jvm_host::android_mirror_heap_limit_mb(total_ram_mb())
++        } else if bootstrap_on {
++            horizon_jvm_host::android_bootstrap_heap_limit_mb(total_ram_mb())
 +        } else {
 +            horizon_jvm_host::android_heap_limit_mb(total_ram_mb())
 +        };
@@ -1489,10 +1492,10 @@ index 0000000..3396667
 +}
 diff --git a/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniBoot.java b/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniBoot.java
 new file mode 100644
-index 0000000..00cdc1f
+index 0000000..c6f89a0
 --- /dev/null
 +++ b/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniBoot.java
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,240 @@
 +package dev.horizon.bridge;
 +
 +import java.io.File;
@@ -1530,6 +1533,7 @@ index 0000000..00cdc1f
 +public final class MiniBoot {
 +    /** File in the mods folder that turns the {@code client} entrypoints on. */
 +    static final String CLIENT_FLAG = "client-entrypoints.on";
++    static final String BOOTSTRAP_FLAG = "vanilla-bootstrap.on";
 +
 +    private MiniBoot() {}
 +
@@ -1571,15 +1575,14 @@ index 0000000..00cdc1f
 +        MiniGameProvider.parentClassPath = parent;
 +
 +        Knot knot = new Knot(EnvType.CLIENT);
-+        knot.init(new String[0]);
++        ClassLoader gameLoader = knot.init(new String[0]);
 +        FabricLoaderImpl loader = FabricLoaderImpl.INSTANCE;
 +        List<String> lines = new ArrayList<>();
 +        Path mods = Paths.get(modsDir);
 +        MirrorServer.init(game);
 +        boolean mirrorOn = MirrorServer.enabled(mods);
-+        boolean bootstrapOn = mirrorOn || Files.isRegularFile(mods.resolve("vanilla-bootstrap.on"));
-+        ClassLoader gameLoader = gameClassLoader(knot);
-+        boolean bootstrapped = !bootstrapOn || bootstrapGame(gameLoader, lines);
++        boolean bootstrapOn = mirrorOn || bootstrapEnabled(mods);
++        boolean bootstrapped = bootstrapOn && bootstrapGame(gameLoader, lines);
 +        loader.prepareModInit(game, null);
 +
 +        for (ModContainer mod : loader.getAllMods()) {
@@ -1633,30 +1636,21 @@ index 0000000..00cdc1f
 +        return Boolean.getBoolean("horizon.bridge.client") || Files.isRegularFile(modsDir.resolve(CLIENT_FLAG));
 +    }
 +
-+    private static ClassLoader gameClassLoader(Knot knot) {
-+        for (String methodName : new String[] {"getClassLoader", "getTargetClassLoader"}) {
-+            try {
-+                Object value = knot.getClass().getMethod(methodName).invoke(knot);
-+                if (value instanceof ClassLoader loader) return loader;
-+            } catch (ReflectiveOperationException ignored) {
-+                // Try the next known loader accessor.
-+            }
-+        }
-+        ClassLoader context = Thread.currentThread().getContextClassLoader();
-+        return context == null ? MiniBoot.class.getClassLoader() : context;
++    private static boolean bootstrapEnabled(Path modsDir) {
++        return Boolean.getBoolean("horizon.bridge.bootstrap")
++                || Files.isRegularFile(modsDir.resolve(BOOTSTRAP_FLAG));
 +    }
 +
 +    private static boolean bootstrapGame(ClassLoader loader, List<String> lines) {
++        long began = System.nanoTime();
 +        try {
-+            Class<?> shared = Class.forName("net.minecraft.SharedConstants", true, loader);
-+            try {
-+                shared.getMethod("tryDetectVersion").invoke(null);
-+            } catch (NoSuchMethodException ignored) {
-+                // Some game versions detect their version during bootstrap.
-+            }
++            Class<?> constants = Class.forName("net.minecraft.SharedConstants", true, loader);
++            constants.getMethod("tryDetectVersion").invoke(null);
 +            Class<?> bootstrap = Class.forName("net.minecraft.server.Bootstrap", true, loader);
 +            bootstrap.getMethod("bootStrap").invoke(null);
-+            lines.add("vanilla bootstrap: bootStrap ok");
++            bootstrap.getMethod("validate").invoke(null);
++            lines.add("vanilla bootstrap ok " + ((System.nanoTime() - began) / 1_000_000)
++                    + " ms, heap " + heapUsed());
 +            return true;
 +        } catch (Throwable t) {
 +            lines.add("vanilla bootstrap failed: " + describe(unwrap(t)));
@@ -1667,22 +1661,18 @@ index 0000000..00cdc1f
 +    private static void freezeRegistries(ClassLoader loader, List<String> lines) {
 +        try {
 +            Class<?> registries = Class.forName("net.minecraft.core.registries.BuiltInRegistries", true, loader);
-+            int frozen = 0;
-+            for (java.lang.reflect.Field field : registries.getFields()) {
-+                if (!java.lang.reflect.Modifier.isStatic(field.getModifiers())) continue;
-+                Object value = field.get(null);
-+                if (value == null) continue;
-+                try {
-+                    value.getClass().getMethod("freeze").invoke(value);
-+                    frozen++;
-+                } catch (NoSuchMethodException ignored) {
-+                    // This field is not a mutable registry.
-+                }
-+            }
-+            lines.add("vanilla registries frozen: " + frozen);
++            registries.getMethod("bootStrap").invoke(null);
++            Class<?> tabs = Class.forName("net.minecraft.world.item.CreativeModeTabs", true, loader);
++            tabs.getMethod("validate").invoke(null);
++            lines.add("vanilla registries frozen, heap " + heapUsed());
 +        } catch (Throwable t) {
 +            lines.add("vanilla registry freeze failed: " + describe(unwrap(t)));
 +        }
++    }
++
++    private static String heapUsed() {
++        Runtime rt = Runtime.getRuntime();
++        return ((rt.totalMemory() - rt.freeMemory()) >> 20) + "/" + (rt.maxMemory() >> 20) + " MB";
 +    }
 +
 +    private static Throwable unwrap(Throwable t) {
@@ -2538,10 +2528,10 @@ index 0000000..1fb6d45
 +}
 diff --git a/crates/horizon-jvm-host/src/lib.rs b/crates/horizon-jvm-host/src/lib.rs
 new file mode 100644
-index 0000000..6dd975a
+index 0000000..d3ede82
 --- /dev/null
 +++ b/crates/horizon-jvm-host/src/lib.rs
-@@ -0,0 +1,347 @@
+@@ -0,0 +1,364 @@
 +//! The base of Horizon's optional Java bridge: one Java VM inside the game process.
 +//!
 +//! The runtime (an OpenJDK 25 `JAVA_HOME`) is never linked: `libjvm` is loaded with `dlopen` at
@@ -2656,6 +2646,11 @@ index 0000000..6dd975a
 +/// Conservative maximum Java heap for the Android game process.
 +pub fn android_heap_limit_mb(total_ram_mb: u32) -> u32 {
 +    (total_ram_mb / 16).clamp(192, 256)
++}
++
++/// Heap for the opt-in vanilla registry bootstrap.
++pub fn android_bootstrap_heap_limit_mb(total_ram_mb: u32) -> u32 {
++    (total_ram_mb / 8).clamp(384, 512)
 +}
 +
 +/// Heap for the opt-in mirror server sharing the VM with Horizon.
@@ -2888,6 +2883,18 @@ index 0000000..6dd975a
 +    let jstr = JString::from(obj);
 +    let text: Option<String> = env.get_string(&jstr).ok().map(String::from);
 +    text
++}
++
++#[cfg(test)]
++mod tests {
++    use super::android_bootstrap_heap_limit_mb;
++
++    #[test]
++    fn bootstrap_heap_is_capped_and_has_a_registry_minimum() {
++        assert_eq!(android_bootstrap_heap_limit_mb(1024), 384);
++        assert_eq!(android_bootstrap_heap_limit_mb(4096), 512);
++        assert_eq!(android_bootstrap_heap_limit_mb(16_384), 512);
++    }
 +}
 diff --git a/crates/horizon-jvm-host/tests/fabric_libs.rs b/crates/horizon-jvm-host/tests/fabric_libs.rs
 new file mode 100644
@@ -3130,10 +3137,10 @@ index cff4472..812983e 100644
          std::mem::take(&mut self.out)
 diff --git a/docs/java-bridge-android.md b/docs/java-bridge-android.md
 new file mode 100644
-index 0000000..6f3df12
+index 0000000..a244830
 --- /dev/null
 +++ b/docs/java-bridge-android.md
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,98 @@
 +# Java bridge on Android (experimental)
 +
 +Opt-in build feature `java-mods`. It runs Fabric mods on a real Java VM (OpenJDK 25) inside the
@@ -3210,9 +3217,11 @@ index 0000000..6f3df12
 +## Experimental vanilla bootstrap and mirror server
 +
 +Creating an empty `vanilla-bootstrap.on` file in `horizon-mods` opts into calling Minecraft's
-+reflective vanilla bootstrap and freezing its built-in registries before server entrypoints run.
-+This bootstrap is also enabled automatically by `mirror-server.on`. It is not a native Horizon
-+content API: the Java registries remain separate from the Rust world's registries and renderer.
++version detection and vanilla bootstrap/validation before mod entrypoints, then validates and
++freezes built-in registries after them. This bootstrap is also enabled automatically by
++`mirror-server.on`. It raises the Java heap target to 384–512 MB; the mirror server uses
++512–768 MB. It is not a native Horizon content API: the Java registries remain separate from
++the Rust world's registries and renderer.
 +
 +Creating `mirror-server.on` additionally opts into the experimental Java server launcher. It
 +raises the Java heap target to 512–768 MB, writes status to `java-game/mirror-status.txt` and

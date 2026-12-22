@@ -18,6 +18,7 @@ requer aceitação explícita da EULA: aceite em `java-game/eula.txt` ou crie `m
 `horizon-mods`. Ele só pode escutar em `127.0.0.1`; o progresso fica em
 `java-game/mirror-status.txt`.
 
+O bootstrap amplia o heap para 384–512 MB; o servidor espelho usa 512–768 MB.
 Isso não conecta os registries Java ao mundo/renderizador Rust, nem faz os conteúdos aparecerem no
 Horizon. O servidor pode não iniciar quando o JAR de cliente da versão não inclui as classes de servidor;
 nesse caso, o motivo é registrado no arquivo de status e o jogo nativo continua funcionando.
