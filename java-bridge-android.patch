@@ -298,7 +298,7 @@ index e6b738c..ff679ce 100644
  
  [lints]
 diff --git a/crates/horizon-client/src/android_main.rs b/crates/horizon-client/src/android_main.rs
-index 0aacf3f..0a329d6 100644
+index 0aacf3f..13c13dd 100644
 --- a/crates/horizon-client/src/android_main.rs
 +++ b/crates/horizon-client/src/android_main.rs
 @@ -219,6 +219,24 @@ fn android_main(app: AndroidApp) {
@@ -326,7 +326,7 @@ index 0aacf3f..0a329d6 100644
      if let Ok(vm) = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) } {
          secure_store::initialize(vm);
      }
-@@ -289,3 +307,272 @@ fn android_main(app: AndroidApp) {
+@@ -289,3 +307,277 @@ fn android_main(app: AndroidApp) {
      drop(launcher);
      drop(_exit_guard);
  }
@@ -421,7 +421,8 @@ index 0aacf3f..0a329d6 100644
 +
 +    fn run(home: &Path, assets: Assets) -> Result<(), String> {
 +        let mods_dir = home.join("horizon-mods");
-+        if !has_jars(&mods_dir) {
++        let java_mods_dir = home.join("horizon-java-mods");
++        if !has_jars(&mods_dir) && !has_jars(&java_mods_dir) {
 +            let names: Vec<String> = std::fs::read_dir(&mods_dir)
 +                .map(|d| {
 +                    d.flatten()
@@ -485,8 +486,12 @@ index 0aacf3f..0a329d6 100644
 +            std::fs::write(&hello, &assets.hello_jar).map_err(|e| e.to_string())?;
 +            add_mods.push(hello);
 +        }
-+        let mod_jars = jars_in(mods_dir, 2);
-+        log::info!("Java bridge: {} mod jar(s) in horizon-mods", mod_jars.len());
++        let mut mod_jars = jars_in(mods_dir, 2);
++        mod_jars.extend(jars_in(&home.join("horizon-java-mods"), 1));
++        log::info!(
++            "Java bridge: {} mod jar(s) in horizon-mods and horizon-java-mods",
++            mod_jars.len()
++        );
 +        // Fabric reads the top level of horizon-mods itself; jars in sub-folders are added by path.
 +        add_mods.extend(mod_jars.iter().filter(|jar| jar.parent() != Some(mods_dir)).cloned());
 +        let has_own_api = mod_jars
@@ -739,6 +744,88 @@ index 306e3e7..2cd7fe0 100644
      /// What mods showed: client mods' lines into the chat, server mods'
      /// to their players.
      pub(super) fn show_mod_output(&mut self) {
+diff --git a/crates/horizon-client/src/jar_transpiler.rs b/crates/horizon-client/src/jar_transpiler.rs
+index b5e58ba..c2c3805 100644
+--- a/crates/horizon-client/src/jar_transpiler.rs
++++ b/crates/horizon-client/src/jar_transpiler.rs
+@@ -1006,6 +1006,31 @@ pub fn transpile_jar_to_horizon_mods(
+     transpile_jar_to_horizon_mods_with_progress(jar_path, profile_dir, &|_, _| {})
+ }
+ 
++fn is_fabric_jar(bytes: &[u8]) -> bool {
++    ZipArchive::new(Cursor::new(bytes))
++        .and_then(|mut archive| archive.by_name("fabric.mod.json").map(|_| ()))
++        .is_ok()
++}
++
++fn keep_fabric_jar_for_java_bridge(
++    jar_path: &Path,
++    profile_dir: &Path,
++    jar_bytes: &[u8],
++) -> Result<(), String> {
++    let name = jar_path.file_name().ok_or_else(|| {
++        format!(
++            "Could not preserve {} for Java mods: missing file name",
++            jar_path.display()
++        )
++    })?;
++    let java_mods_dir = profile_dir.join("horizon-java-mods");
++    fs::create_dir_all(&java_mods_dir)
++        .map_err(|e| format!("create {}: {e}", java_mods_dir.display()))?;
++    let destination = java_mods_dir.join(name);
++    fs::write(&destination, jar_bytes)
++        .map_err(|e| format!("preserve Java mod at {}: {e}", destination.display()))
++}
++
+ /// Runs the full native `horizon-port-pack` pipeline (`check::check`, `carry::carry`, `classes::census`,
+ /// `events::report`) on `jar_path` and synthesizes both the carried-over `.hmod` content package
+ /// (`<profile_dir>/horizon-mods/<id>/` + `<id>.hmod`) and the real-time `.hmod` native hook bundle
+@@ -1025,6 +1050,9 @@ pub fn transpile_jar_to_horizon_mods_with_progress(
+         fs::read(jar_path).map_err(|e| format!("Could not read {}: {e}", jar_path.display()))?;
+     let mut jar = ZipArchive::new(Cursor::new(&jar_bytes))
+         .map_err(|e| format!("Invalid Java .jar archive {}: {e}", jar_path.display()))?;
++    if is_fabric_jar(&jar_bytes) {
++        keep_fabric_jar_for_java_bridge(jar_path, profile_dir, &jar_bytes)?;
++    }
+ 
+     let fallback_stem = jar_path
+         .file_stem()
+@@ -2961,7 +2989,9 @@ mod tests {
+     #[test]
+     fn transpiles_fabric_jar_into_valid_hnmod_and_hmod() {
+         let dir = tempfile::tempdir().unwrap();
+-        let jar_path = dir.path().join("appleskin-fabric-mc1.21-3.0.6.jar");
++        let import_dir = dir.path().join("horizon-mods");
++        fs::create_dir_all(&import_dir).unwrap();
++        let jar_path = import_dir.join("appleskin-fabric-mc1.21-3.0.6.jar");
+         {
+             let file = File::create(&jar_path).unwrap();
+             let mut zip = ZipWriter::new(file);
+@@ -2983,6 +3013,7 @@ mod tests {
+                 .unwrap();
+             zip.finish().unwrap();
+         }
++        let original_jar = fs::read(&jar_path).unwrap();
+ 
+         let info = transpile_jar_to_horizon_mods(&jar_path, dir.path()).unwrap();
+         assert_eq!(info.id, "appleskin");
+@@ -2991,6 +3022,16 @@ mod tests {
+         assert!(info.hnmod_path.exists());
+         assert!(info.hmod_path.exists());
+         assert!(info.features.iter().any(|f| f == "appleskin_hud"));
++        assert!(!jar_path.exists());
++        assert_eq!(
++            fs::read(
++                dir.path()
++                    .join("horizon-java-mods")
++                    .join(jar_path.file_name().unwrap())
++            )
++            .unwrap(),
++            original_jar
++        );
+ 
+         // Verify horizon_mods::index::native::Bundle::read accepts the generated native .hmod
+         let bundle = horizon_mods::index::native::Bundle::read(&info.hnmod_path).unwrap();
 diff --git a/crates/horizon-client/src/official_install.rs b/crates/horizon-client/src/official_install.rs
 index 69ff64c..f288072 100644
 --- a/crates/horizon-client/src/official_install.rs
@@ -3137,10 +3224,10 @@ index cff4472..812983e 100644
          std::mem::take(&mut self.out)
 diff --git a/docs/java-bridge-android.md b/docs/java-bridge-android.md
 new file mode 100644
-index 0000000..a244830
+index 0000000..d777687
 --- /dev/null
 +++ b/docs/java-bridge-android.md
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,100 @@
 +# Java bridge on Android (experimental)
 +
 +Opt-in build feature `java-mods`. It runs Fabric mods on a real Java VM (OpenJDK 25) inside the
@@ -3155,8 +3242,10 @@ index 0000000..a244830
 +
 +There is no second import screen. The bridge reads `<files>/horizon-mods/*.jar`, the folder
 +Horizon's own mod import fills ("+ Pick .jar") and the Files app shows as "Mods". Jars there that
-+are not Fabric mods are ignored by Fabric Loader. **While that folder holds no `.jar` the bridge
-+stays completely off: no VM, no downloads, no memory.**
++are not Fabric mods are ignored by Fabric Loader. When the importer converts a Fabric jar to
++Horizon content and removes the imported copy from `horizon-mods`, it keeps the original jar in
++`<files>/horizon-java-mods` for Fabric Loader. **While neither folder contains a `.jar`, the
++bridge stays completely off: no VM, no downloads, no memory.**
 +
 +## What is in
 +
