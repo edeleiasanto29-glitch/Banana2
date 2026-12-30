@@ -1579,10 +1579,10 @@ index 0000000..3396667
 +}
 diff --git a/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniBoot.java b/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniBoot.java
 new file mode 100644
-index 0000000..c6f89a0
+index 0000000..efab903
 --- /dev/null
 +++ b/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniBoot.java
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,263 @@
 +package dev.horizon.bridge;
 +
 +import java.io.File;
@@ -1620,6 +1620,11 @@ index 0000000..c6f89a0
 +public final class MiniBoot {
 +    /** File in the mods folder that turns the {@code client} entrypoints on. */
 +    static final String CLIENT_FLAG = "client-entrypoints.on";
++    /**
++     * File in the mods folder that runs vanilla's own start-up (version + built-in registries)
++     * before the mods' entrypoints, so mods can reach {@code Blocks}, {@code Items} and the
++     * registries. Needs more heap than the default (the app raises it when the file exists).
++     */
 +    static final String BOOTSTRAP_FLAG = "vanilla-bootstrap.on";
 +
 +    private MiniBoot() {}
@@ -1664,9 +1669,13 @@ index 0000000..c6f89a0
 +        Knot knot = new Knot(EnvType.CLIENT);
 +        ClassLoader gameLoader = knot.init(new String[0]);
 +        FabricLoaderImpl loader = FabricLoaderImpl.INSTANCE;
++
 +        List<String> lines = new ArrayList<>();
++        // What vanilla's own main runs before Fabric calls the entrypoints. Opt-in: it needs far
++        // more heap than the bare loader. A failure is reported and the mods still start.
 +        Path mods = Paths.get(modsDir);
 +        MirrorServer.init(game);
++        // The mirror server (real Minecraft server classes, loopback only) needs the bootstrap.
 +        boolean mirrorOn = MirrorServer.enabled(mods);
 +        boolean bootstrapOn = mirrorOn || bootstrapEnabled(mods);
 +        boolean bootstrapped = bootstrapOn && bootstrapGame(gameLoader, lines);
@@ -1684,25 +1693,26 @@ index 0000000..c6f89a0
 +                    ClientModInitializer::onInitializeClient, lines);
 +        }
 +
++        // Mods with a dedicated-server side get it too: the mirror server is one.
 +        int[] serverRun = {0, 0};
-+        if (mirrorOn && bootstrapped) {
++        if (mirrorOn) {
 +            serverRun = invoke(loader, "server", DedicatedServerModInitializer.class,
 +                    DedicatedServerModInitializer::onInitializeServer, lines);
 +        }
 +
-+        if (bootstrapped && bootstrapOn) {
++        if (bootstrapped) {
 +            freezeRegistries(gameLoader, lines);
 +        }
++
 +        if (EventProbe.enabled(mods, mirrorOn)) {
 +            EventProbe.install(gameLoader, lines);
 +        }
 +        String mirror = "off";
 +        if (mirrorOn) {
 +            if (!bootstrapped) {
-+                lines.add("mirror server not started: vanilla bootstrap failed");
-+            } else {
-+                mirror = MirrorServer.launch(gameLoader, mods, game, lines) ? "launching" : "failed";
++                lines.add("mirror server not started: it needs the vanilla bootstrap, which failed");
 +            }
++            mirror = bootstrapped && MirrorServer.launch(gameLoader, mods, game, lines) ? "launching" : "failed";
 +        }
 +
 +        Runtime rt = Runtime.getRuntime();
@@ -1719,47 +1729,48 @@ index 0000000..c6f89a0
 +        return lines.toArray(new String[0]);
 +    }
 +
-+    private static boolean clientEntrypointsEnabled(Path modsDir) {
-+        return Boolean.getBoolean("horizon.bridge.client") || Files.isRegularFile(modsDir.resolve(CLIENT_FLAG));
-+    }
-+
 +    private static boolean bootstrapEnabled(Path modsDir) {
-+        return Boolean.getBoolean("horizon.bridge.bootstrap")
-+                || Files.isRegularFile(modsDir.resolve(BOOTSTRAP_FLAG));
++        return Boolean.getBoolean("horizon.bridge.bootstrap") || Files.isRegularFile(modsDir.resolve(BOOTSTRAP_FLAG));
 +    }
 +
-+    private static boolean bootstrapGame(ClassLoader loader, List<String> lines) {
++    /**
++     * Vanilla's start-up as its server {@code Main} runs it: the version, then the built-in
++     * registries (blocks, items, entity types...) and their check. Pure Java data: no world, no
++     * window. Reflection through Knot's class loader, so Mixins and Fabric API's hooks apply to
++     * these classes as they load. Same sequence as the desktop bridge (MIT).
++     *
++     * @return whether it finished; the outcome and the heap it took are added to {@code lines}
++     */
++    private static boolean bootstrapGame(ClassLoader gameLoader, List<String> lines) {
 +        long began = System.nanoTime();
 +        try {
-+            Class<?> constants = Class.forName("net.minecraft.SharedConstants", true, loader);
++            Class<?> constants = Class.forName("net.minecraft.SharedConstants", true, gameLoader);
 +            constants.getMethod("tryDetectVersion").invoke(null);
-+            Class<?> bootstrap = Class.forName("net.minecraft.server.Bootstrap", true, loader);
++            Class<?> bootstrap = Class.forName("net.minecraft.server.Bootstrap", true, gameLoader);
 +            bootstrap.getMethod("bootStrap").invoke(null);
 +            bootstrap.getMethod("validate").invoke(null);
-+            lines.add("vanilla bootstrap ok " + ((System.nanoTime() - began) / 1_000_000)
-+                    + " ms, heap " + heapUsed());
++            lines.add("bootstrap ok " + ((System.nanoTime() - began) / 1_000_000) + " ms, heap " + heapUsed());
 +            return true;
 +        } catch (Throwable t) {
-+            lines.add("vanilla bootstrap failed: " + describe(unwrap(t)));
++            lines.add("bootstrap failed (mods still start): " + describe(unwrap(t)));
 +            return false;
 +        }
 +    }
 +
-+    private static void freezeRegistries(ClassLoader loader, List<String> lines) {
++    /**
++     * Freezes the built-in registries once the mods have registered their content, as Fabric
++     * API's own hook does right after the entrypoints on a real start.
++     */
++    private static void freezeRegistries(ClassLoader gameLoader, List<String> lines) {
 +        try {
-+            Class<?> registries = Class.forName("net.minecraft.core.registries.BuiltInRegistries", true, loader);
++            Class<?> registries = Class.forName("net.minecraft.core.registries.BuiltInRegistries", true, gameLoader);
 +            registries.getMethod("bootStrap").invoke(null);
-+            Class<?> tabs = Class.forName("net.minecraft.world.item.CreativeModeTabs", true, loader);
++            Class<?> tabs = Class.forName("net.minecraft.world.item.CreativeModeTabs", true, gameLoader);
 +            tabs.getMethod("validate").invoke(null);
-+            lines.add("vanilla registries frozen, heap " + heapUsed());
++            lines.add("registries frozen, heap " + heapUsed());
 +        } catch (Throwable t) {
-+            lines.add("vanilla registry freeze failed: " + describe(unwrap(t)));
++            lines.add("registries freeze failed: " + describe(unwrap(t)));
 +        }
-+    }
-+
-+    private static String heapUsed() {
-+        Runtime rt = Runtime.getRuntime();
-+        return ((rt.totalMemory() - rt.freeMemory()) >> 20) + "/" + (rt.maxMemory() >> 20) + " MB";
 +    }
 +
 +    private static Throwable unwrap(Throwable t) {
@@ -1769,8 +1780,13 @@ index 0000000..c6f89a0
 +        return t;
 +    }
 +
-+    static String describeForLog(Throwable t) {
-+        return describe(unwrap(t));
++    private static String heapUsed() {
++        Runtime rt = Runtime.getRuntime();
++        return ((rt.totalMemory() - rt.freeMemory()) >> 20) + "/" + (rt.maxMemory() >> 20) + " MB";
++    }
++
++    private static boolean clientEntrypointsEnabled(Path modsDir) {
++        return Boolean.getBoolean("horizon.bridge.client") || Files.isRegularFile(modsDir.resolve(CLIENT_FLAG));
 +    }
 +
 +    /**
@@ -1805,6 +1821,11 @@ index 0000000..c6f89a0
 +        return new int[] {ok, failed};
 +    }
 +
++    /** {@link #describe} for the other classes of the bridge. */
++    static String describeForLog(Throwable t) {
++        return describe(t);
++    }
++
 +    private static String describe(Throwable t) {
 +        StringBuilder text = new StringBuilder();
 +        Throwable current = t;
@@ -1813,14 +1834,16 @@ index 0000000..c6f89a0
 +            if (depth > 0) text.append("\ncaused by ");
 +            text.append(current);
 +            StackTraceElement[] frames = current.getStackTrace();
-+            for (int i = 0; i < Math.min(frames.length, depth == 0 ? 6 : 12); i++) {
++            for (int i = 0; i < Math.min(frames.length, depth == 0 ? 10 : 20); i++) {
 +                text.append("\n    at ").append(frames[i]);
 +            }
 +            if (current.getCause() == current) break;
 +            current = current.getCause();
 +            depth++;
 +        }
-+        return text.toString();
++        // The app's diagnostics export hides dotted names (it takes them for web addresses), which
++        // also hides class names; "~" keeps them readable: net~minecraft~Util instead of a blank.
++        return text.toString().replaceAll("(?<=[A-Za-z0-9_$])\\.(?=[A-Za-z_$])", "~");
 +    }
 +}
 diff --git a/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniGameProvider.java b/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniGameProvider.java
